@@ -1,6 +1,10 @@
+<div align="center">
+  <img src="../assets/aegis-logo.png" alt="AEGIS Agent Identity Governance logo" width="220">
+</div>
+
 # SOC Triage Playbook
 
-Every primary hunting query and alert-correlation query outputs a `TriageVerdict`. Start from it, then branch on what the evidence shows: dismiss for baseline tuning, or revoke tokens and hunt persistence.
+Use `TriageVerdict` to prioritize Starlink-related sign-in and alert findings. Review the supporting identity, device, and session evidence before recording a disposition. Verify legitimate activity before dismissal and use corroborated replay evidence to initiate containment and a persistence hunt.
 
 ```mermaid
 flowchart TD
@@ -26,21 +30,20 @@ flowchart TD
 | Verdict | Meaning |
 |---|---|
 | `HIGH_SUSPICION` | An ASN shift with a Starlink or secondary ASN, paired with a blank or unmanaged device or a non-onboarded MDE status. Also OS or user-agent divergence on an unmanaged endpoint. |
-| `LOW_SUSPICION` | Same device and OS across dual-ISP or cellular failover (AS14593 plus a secondary ASN). Needs quick verification. |
+| `LOW_SUSPICION` | The same device and OS appear across a change consistent with dual-ISP or cellular failover. Verify the network change promptly. |
 | `LIKELY_BENIGN` | Pure AS14593 gateway hops with consistent device, OS, and browser and no correlated risk or alert. Sentinel verifies compliance and management from Entra. Defender XDR also checks MDE onboarding. The alert-correlation hunt has a separate travel-alert exception below. |
 | `INVESTIGATE` | Mixed network, partial telemetry, or multi-device anomalies that match none of the above. |
 
 ## Field meanings
 
-- `Escalate`: for `HIGH_SUSPICION`, the sign-in hunts require a counted alert or risk event. The alert-correlation hunt requires matching impacted device evidence.
-- `AlertCount`: distinct alerts for the account in lookback (XDR), or Entra risk events correlated to either sign-in (Sentinel). Any counted event disqualifies `LIKELY_BENIGN` in the sign-in hunts.
-- `HighRiskReplayIndicator` (Sentinel): `anomalousToken` or `tokenIssuerAnomaly` risk events. Disqualifies `LIKELY_BENIGN`.
+- **`Escalate`.** For `HIGH_SUSPICION`, the sign-in hunts require a counted alert or risk event. The alert-correlation hunt requires matching impacted-device evidence.
+- **`AlertCount`.** Defender XDR counts distinct account alerts in the lookback window. Sentinel counts Entra risk events correlated to either sign-in. A counted event disqualifies `LIKELY_BENIGN` in these hunts.
+- **`HighRiskReplayIndicator` (Sentinel).** Flags `anomalousToken` or `tokenIssuerAnomaly`. Either event disqualifies `LIKELY_BENIGN`.
 - `PivotNearby` (XDR posture hunt) contributes to the verdict. `StarlinkRiskCorrelated` (Sentinel hop) summarizes travel and replay evidence.
 
 ## Alert-correlated findings (starlink-alert-correlation.kql)
 
-The alert query classifies each Starlink-correlated alert with the same verdict set.
-Immediate escalation requires the matching account and impacted device on the same alert evidence row. When evidence lists them separately, verify the relationship during triage.
+For immediate escalation, confirm that one alert evidence row identifies both the matching account and impacted device. When the query finds account and time proximity alone, verify the relationship during triage.
 
 | Finding | Verdict | Action |
 |---|---|---|
@@ -48,13 +51,13 @@ Immediate escalation requires the matching account and impacted device on the sa
 | Untrusted Starlink sign-in shares the account and time window | `HIGH_SUSPICION` | Verify the relationship before containment unless there is replay evidence. |
 | Missing posture evidence and no confirmed untrusted sign-in | `INVESTIGATE` | Collect device and sign-in evidence before deciding. |
 | Replay-type alert (anomalous token, AiTM, session cookie) | `INVESTIGATE` | Revoke tokens as a precaution. Check sign-in timeline. Escalate to Tier 2. |
-| Non-travel High or Critical alert on a trusted device | `INVESTIGATE` | Review the alert on its own merits. Posture does not explain it. |
+| Non-travel High or Critical alert on a trusted device | `INVESTIGATE` | Review the alert evidence and assess its impact independently of device posture. |
 | Travel alert on a trusted device, no replay indicator | `LIKELY_BENIGN` | Spot-check. Dismiss to tune baseline after confirmation. |
 | Other alert on a trusted device | `LOW_SUSPICION` | Verify with user. Dismiss if confirmed. |
 
 ## Dismissal vs. revocation
 
-Dismiss a risk event or alert after confirming legitimate activity. Contain immediately for an escalated verdict or replay indicator. Verify an uncorroborated high verdict promptly and contain if the user denies the sign-in or the team cannot verify it.
+Record the evidence for each response decision. Confirm legitimate activity before dismissal. Contain immediately for an escalated verdict or replay indicator. For an uncorroborated high verdict, contact the user promptly and contain if the user denies the sign-in or verification leaves it unresolved.
 
 | Situation | Dismiss (baseline tuning) | Revoke and hunt |
 |---|---|---|
@@ -106,9 +109,7 @@ Dismiss a risk event or alert after confirming legitimate activity. Contain imme
 
 ## Closure criteria
 
-- The verdict is resolved as legitimate with confirmation, or
-- Containment is complete, persistence is removed, and the user has re-registered phishing-resistant MFA, and
-- The ticket records the evidence rows, the decision, and the analyst.
+Close the case after confirming legitimate activity or completing containment, removing any confirmed persistence, and having the user re-register phishing-resistant MFA as applicable. Record the evidence, disposition, and responsible analyst in the incident ticket.
 
 ## Do not
 
@@ -116,3 +117,5 @@ Dismiss a risk event or alert after confirming legitimate activity. Contain imme
 - Do not dismiss a risk event or alert without confirmation.
 - Do not treat an empty persistence audit as proof of safety.
 - Do not treat a clean static validation as proof that the queries run in your tenant.
+
+Copyright (c) 2026 Albert Jee, AEGIS JEE Advisory LLC.
