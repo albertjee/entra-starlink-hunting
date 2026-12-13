@@ -1,0 +1,51 @@
+// ============================================================================
+// Title:    Post-Hop Persistence Audit (Sentinel AuditLogs)
+// Severity: High
+// MITRE:    T1098     Account Manipulation
+//           T1550.001 Use Alternate Authentication Material: Application Access Token
+//           T1078     Valid Accounts
+// Tables:   SigninLogs, AADNonInteractiveUserSignInLogs, AuditLogs
+// Params:   lookback, hopWindow, persistenceWindow, starlinkAsn
+// Version:  1.0.0
+// License:  MIT (see LICENSE)
+// Note:     Finds high-risk persistence operations within persistenceWindow after a
+//           multi-ASN hop. An empty result is not proof of safety; review AuditLogs manually.
+//
+// Defender XDR variant (verify in your tenant; Entra audit events may not be
+// present in CloudAppEvents):
+//   Time:      Timestamp
+//   Actor:     AccountObjectId / AccountDisplayName
+//   ActionType in ("User registered security info", "Admin registered security info",
+//                  "Consent to application", "Add app role assignment to service principal")
+//   Correlate with hop rows from queries/defender-xdr/same-session-ip-hop-xdr.kql.
+// ============================================================================
+let lookback = 14d;
+let hopWindow = 2h;
+let persistenceWindow = 2h;
+let hopSeconds = tolong(hopWindow / 1s);
+let starlinkAsn = "14593";
+let persistenceOps = dynamic(["User registered security info", "Admin registered security info", "Consent to application", "Add app role assignment to service principal"]);
+let suspiciousHops = union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+| where TimeGenerated > ago(lookback)
+| where isnotempty(UserPrincipalName)
+| extend ASN = tostring(column_ifexists("AutonomousSystemNumber", ""))
+| project TimeGenerated, UserPrincipalName, IPAddress, ASN
+| order by UserPrincipalName asc, TimeGenerated asc
+| serialize
+| extend PrevUser = prev(UserPrincipalName), PrevTime = prev(TimeGenerated), PrevIP = prev(IPAddress), PrevASN = prev(ASN)
+| where PrevUser == UserPrincipalName and IPAddress != PrevIP and ASN != PrevASN
+| where ASN == starlinkAsn or PrevASN == starlinkAsn
+| extend HopSeconds = datetime_diff("second", TimeGenerated, PrevTime)
+| where HopSeconds between (0 .. hopSeconds)
+| project UserPrincipalName, HopTime = TimeGenerated, HopFrom = PrevASN, HopTo = ASN;
+let persistenceEvents = AuditLogs
+| where TimeGenerated > ago(lookback)
+| where OperationName in (persistenceOps)
+| extend Actor = tostring(InitiatedBy.user.userPrincipalName)
+| project AuditTime = TimeGenerated, OperationName, Actor, Result, CorrelationId;
+suspiciousHops
+| join kind=inner (persistenceEvents) on $left.UserPrincipalName == $right.Actor
+| where AuditTime between (HopTime .. (HopTime + persistenceWindow))
+| summarize Operations = make_set(OperationName), OperationCount = count(), FirstAuditTime = min(AuditTime), LastAuditTime = max(AuditTime) by UserPrincipalName, HopTime, HopFrom, HopTo
+| extend PersistenceFinding = "POST_HOP_PERSISTENCE_OBSERVED"
+| order by HopTime desc

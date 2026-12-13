@@ -1,0 +1,70 @@
+// ============================================================================
+// Title:    Same-Session IP Hop (Sentinel, generic session replay)
+// Severity: High
+// MITRE:    T1550.001 Use Alternate Authentication Material: Application Access Token
+//           T1539     Steal Web Session Cookie
+//           T1557     Adversary-in-the-Middle
+// Tables:   SigninLogs, AADNonInteractiveUserSignInLogs
+// Params:   lookback, velocityThresholdKmH, idleGapSeconds, starlinkAsn
+// Version:  1.0.0
+// License:  MIT (see LICENSE)
+// Note:     Session key order: SessionId, then CorrelationId, then a fallback of
+//           user|device|UA|app with a 30-minute idle gap. Works without Starlink,
+//           so it also catches stolen-cookie replay.
+// ============================================================================
+let lookback = 14d;
+let velocityThresholdKmH = 900.0;
+let idleGapSeconds = 1800;
+let starlinkAsn = "14593";
+let signIns = union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+| where TimeGenerated > ago(lookback)
+| where isnotempty(UserPrincipalName)
+| extend DeviceDetail = column_ifexists("DeviceDetail", dynamic(null))
+| extend LocationDetails = column_ifexists("LocationDetails", dynamic(null))
+| extend ASN = tostring(column_ifexists("AutonomousSystemNumber", ""))
+| extend DeviceId = tostring(DeviceDetail.deviceId)
+| extend IsCompliant = tolower(tostring(DeviceDetail.isCompliant))
+| extend IsManaged = tolower(tostring(DeviceDetail.isManaged))
+| extend TrustType = tostring(DeviceDetail.trustType)
+| extend OS = tostring(DeviceDetail.operatingSystem)
+| extend Browser = tostring(DeviceDetail.browser)
+| extend Lat = todouble(LocationDetails.geoCoordinates.latitude)
+| extend Lon = todouble(LocationDetails.geoCoordinates.longitude)
+| extend SessionId = tostring(column_ifexists("SessionId", ""))
+| extend SessionKeyType = case(isnotempty(SessionId), "SessionId", isnotempty(CorrelationId), "CorrelationId", "Fallback")
+| extend SessionKey = case(
+    SessionKeyType == "SessionId", SessionId,
+    SessionKeyType == "CorrelationId", strcat("corr:", tostring(CorrelationId)),
+    strcat("fb:", UserPrincipalName, "|", DeviceId, "|", UserAgent, "|", tostring(AppId)))
+| project TimeGenerated, UserPrincipalName, SessionKey, SessionKeyType, CorrelationId, IPAddress, ASN, DeviceId, IsCompliant, IsManaged, TrustType, OS, Browser, UserAgent, Lat, Lon;
+signIns
+| order by SessionKey asc, TimeGenerated asc
+| serialize
+| extend PrevKey = prev(SessionKey), PrevTime = prev(TimeGenerated), PrevIP = prev(IPAddress), PrevASN = prev(ASN), PrevDeviceId = prev(DeviceId), PrevCompliant = prev(IsCompliant), PrevManaged = prev(IsManaged), PrevOS = prev(OS), PrevBrowser = prev(Browser), PrevUA = prev(UserAgent), PrevLat = prev(Lat), PrevLon = prev(Lon)
+| where PrevKey == SessionKey
+| where IPAddress != PrevIP
+| extend HopSeconds = datetime_diff("second", TimeGenerated, PrevTime)
+| where SessionKeyType != "Fallback" or HopSeconds <= idleGapSeconds
+| extend dLat = radians(Lat - PrevLat)
+| extend dLon = radians(Lon - PrevLon)
+| extend hav = min_of(1.0, pow(sin(dLat / 2), 2) + cos(radians(PrevLat)) * cos(radians(Lat)) * pow(sin(dLon / 2), 2))
+| extend DistanceKm = 2 * 6371.0 * atan2(sqrt(hav), sqrt(1 - hav))
+| extend SpeedKmH = iff(HopSeconds > 0, DistanceKm / (HopSeconds / 3600.0), real(null))
+| extend VelocityFlag = case(SpeedKmH > 1800, "Strong", SpeedKmH > velocityThresholdKmH, "Elevated", "None")
+| extend IsPivot = ASN != PrevASN
+| extend IsPureStarlink = ASN == starlinkAsn and PrevASN == starlinkAsn
+| extend DeviceChanged = coalesce(DeviceId != PrevDeviceId, true)
+| extend OSChanged = coalesce(OS != PrevOS, true)
+| extend BrowserChanged = coalesce(Browser != PrevBrowser, true)
+| extend UAChanged = coalesce(UserAgent != PrevUA, true)
+| extend Unmanaged = IsManaged != "true"
+| extend Trusted = IsCompliant == "true" and IsManaged == "true"
+| extend TrustedPrev = PrevCompliant == "true" and PrevManaged == "true"
+| extend TriageVerdict = case(
+    (IsPivot and (isempty(DeviceId) or Unmanaged)) or ((DeviceChanged or OSChanged or UAChanged) and Unmanaged), "HIGH_SUSPICION",
+    IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev, "LIKELY_BENIGN",
+    IsPivot and not(DeviceChanged) and not(OSChanged), "LOW_SUSPICION",
+    "INVESTIGATE")
+| extend Evidence = strcat("Key ", SessionKeyType, " | ASN ", PrevASN, " -> ", ASN, " | IP ", PrevIP, " -> ", IPAddress, " | DeviceChanged=", tostring(DeviceChanged), " | OSChanged=", tostring(OSChanged), " | BrowserChanged=", tostring(BrowserChanged), " | UAChanged=", tostring(UAChanged), " | Speed=", tostring(round(SpeedKmH, 0)), " km/h")
+| project TriageVerdict, UserPrincipalName, SessionKeyType, PrevTime, TimeGenerated, HopSeconds, PrevASN, ASN, PrevIP, IPAddress, DeviceId, IsCompliant, IsManaged, OS, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, Evidence
+| order by TriageVerdict asc, TimeGenerated desc

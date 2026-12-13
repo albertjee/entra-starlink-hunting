@@ -1,0 +1,54 @@
+// ============================================================================
+// Title:    Starlink Device Posture Hunt (Defender XDR)
+// Severity: Medium
+// MITRE:    T1550.001 Use Alternate Authentication Material: Application Access Token
+//           T1539     Steal Web Session Cookie
+//           T1557     Adversary-in-the-Middle
+// Tables:   AADSignInEventsBeta, DeviceInfo
+// Params:   lookback, hopWindow, starlinkAsn
+// Version:  1.0.0
+// License:  MIT (see LICENSE)
+// Note:     Device-posture-first. Each Starlink (AS14593) sign-in is enriched with
+//           the latest DeviceInfo record and classified by posture. Alert correlation
+//           (AlertInfo / AlertEvidence) is intentionally not joined here.
+// ============================================================================
+let lookback = 14d;
+let hopWindow = 2h;
+let hopSeconds = tolong(hopWindow / 1s);
+let starlinkAsn = 14593;
+let deviceInventory = DeviceInfo
+| where Timestamp > ago(lookback)
+| where isnotempty(AadDeviceId)
+| summarize arg_max(Timestamp, DeviceName, OnboardingStatus, OSPlatform, OSVersion, ClientVersion, JoinType) by AadDeviceId
+| project-rename DeviceInventoryTime = Timestamp, MdeDeviceName = DeviceName, MdeOnboardingStatus = OnboardingStatus, MdeOSPlatform = OSPlatform, MdeOSVersion = OSVersion, MdeClientVersion = ClientVersion, MdeJoinType = JoinType;
+AADSignInEventsBeta
+| where Timestamp > ago(lookback)
+| where isnotempty(AccountUpn)
+| extend ASN = toint(NetworkAutonomousSystemNumber)
+| join kind=leftouter (deviceInventory) on $left.EntraDeviceId == $right.AadDeviceId
+| project-away AadDeviceId
+| order by AccountUpn asc, Timestamp asc
+| serialize
+| extend PrevUpn = prev(AccountUpn), PrevTs = prev(Timestamp), PrevAsn = prev(ASN), PrevIp = prev(IPAddress), PrevDevice = prev(EntraDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser)
+| extend NextUpn = next(AccountUpn), NextTs = next(Timestamp), NextAsn = next(ASN)
+| extend PrevWithin = coalesce(PrevUpn == AccountUpn and datetime_diff("second", Timestamp, PrevTs) between (0 .. hopSeconds), false)
+| extend NextWithin = coalesce(NextUpn == AccountUpn and datetime_diff("second", NextTs, Timestamp) between (0 .. hopSeconds), false)
+| extend PivotNearby = coalesce((PrevWithin and PrevAsn != ASN) or (NextWithin and NextAsn != ASN), false)
+| extend DeviceChanged = coalesce(PrevWithin and PrevDevice != EntraDeviceId, false)
+| extend OsBrowserDiverged = coalesce(PrevWithin and (PrevOs != OSPlatform or PrevBrowser != Browser), false)
+| extend PostureState = case(
+    isempty(EntraDeviceId), "NoDeviceIdentity",
+    coalesce(MdeOnboardingStatus, "") != "Onboarded", "NotMdeOnboarded",
+    tolower(tostring(IsCompliant)) != "true", "Uncompliant",
+    isempty(DeviceTrustType), "Unmanaged",
+    "Trusted")
+| where ASN == starlinkAsn
+| extend Unmanaged = PostureState in ("NoDeviceIdentity", "NotMdeOnboarded", "Unmanaged")
+| extend TriageVerdict = case(
+    (PivotNearby and Unmanaged) or ((DeviceChanged or OsBrowserDiverged) and Unmanaged), "HIGH_SUSPICION",
+    PostureState == "Trusted" and not(PivotNearby) and not(DeviceChanged) and not(OsBrowserDiverged), "LIKELY_BENIGN",
+    PostureState == "Trusted" and PivotNearby and not(DeviceChanged) and not(OsBrowserDiverged), "LOW_SUSPICION",
+    "INVESTIGATE")
+| extend Evidence = strcat("ASN ", tostring(PrevAsn), " -> ", tostring(ASN), " | Posture=", PostureState, " | MDE=", coalesce(MdeOnboardingStatus, "NotInInventory"), " | Pivot=", tostring(PivotNearby), " | DeviceChanged=", tostring(DeviceChanged), " | OsBrowserDiverged=", tostring(OsBrowserDiverged))
+| project TriageVerdict, Timestamp, AccountUpn, IPAddress, ASN, EntraDeviceId, MdeDeviceName, MdeOnboardingStatus, MdeOSPlatform, MdeOSVersion, MdeJoinType, DeviceTrustType, IsCompliant, OSPlatform, Browser, Application, SessionId, PostureState, PivotNearby, DeviceChanged, OsBrowserDiverged, Evidence
+| order by TriageVerdict asc, Timestamp desc

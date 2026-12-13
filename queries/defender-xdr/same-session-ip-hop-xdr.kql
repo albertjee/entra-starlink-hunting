@@ -1,0 +1,62 @@
+// ============================================================================
+// Title:    Same-Session IP Hop (Defender XDR)
+// Severity: High
+// MITRE:    T1550.001 Use Alternate Authentication Material: Application Access Token
+//           T1539     Steal Web Session Cookie
+//           T1557     Adversary-in-the-Middle
+// Tables:   AADSignInEventsBeta, DeviceInfo
+// Params:   lookback, velocityThresholdKmH, starlinkAsn
+// Version:  1.0.0
+// License:  MIT (see LICENSE)
+// Note:     Pairs consecutive sign-ins sharing a SessionId. Latitude and Longitude
+//           are read with column_ifexists; if your tenant lacks them, velocity
+//           reports None and the verdict still computes.
+// ============================================================================
+let lookback = 14d;
+let velocityThresholdKmH = 900.0;
+let starlinkAsn = 14593;
+let deviceInventory = DeviceInfo
+| where Timestamp > ago(lookback)
+| where isnotempty(AadDeviceId)
+| summarize arg_max(Timestamp, DeviceName, OnboardingStatus, OSPlatform, OSVersion, ClientVersion, JoinType) by AadDeviceId
+| project-rename DeviceInventoryTime = Timestamp, MdeDeviceName = DeviceName, MdeOnboardingStatus = OnboardingStatus, MdeOSPlatform = OSPlatform, MdeOSVersion = OSVersion, MdeClientVersion = ClientVersion, MdeJoinType = JoinType;
+AADSignInEventsBeta
+| where Timestamp > ago(lookback)
+| where isnotempty(SessionId)
+| extend ASN = toint(NetworkAutonomousSystemNumber)
+| extend UA = tostring(column_ifexists("UserAgent", ""))
+| extend Lat = todouble(column_ifexists("Latitude", ""))
+| extend Lon = todouble(column_ifexists("Longitude", ""))
+| extend CompliantNorm = tolower(tostring(IsCompliant))
+| join kind=leftouter (deviceInventory) on $left.EntraDeviceId == $right.AadDeviceId
+| project-away AadDeviceId
+| order by SessionId asc, Timestamp asc
+| serialize
+| extend PrevSession = prev(SessionId), PrevTs = prev(Timestamp), PrevIp = prev(IPAddress), PrevAsn = prev(ASN), PrevDevice = prev(EntraDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser), PrevUa = prev(UA), PrevLat = prev(Lat), PrevLon = prev(Lon), PrevCompliant = prev(CompliantNorm), PrevTrustType = prev(DeviceTrustType), PrevOnboard = prev(MdeOnboardingStatus)
+| where PrevSession == SessionId
+| where IPAddress != PrevIp
+| extend HopSeconds = datetime_diff("second", Timestamp, PrevTs)
+| where HopSeconds >= 0
+| extend dLat = radians(Lat - PrevLat)
+| extend dLon = radians(Lon - PrevLon)
+| extend hav = min_of(1.0, pow(sin(dLat / 2), 2) + cos(radians(PrevLat)) * cos(radians(Lat)) * pow(sin(dLon / 2), 2))
+| extend DistanceKm = 2 * 6371.0 * atan2(sqrt(hav), sqrt(1 - hav))
+| extend SpeedKmH = iff(HopSeconds > 0, DistanceKm / (HopSeconds / 3600.0), real(null))
+| extend VelocityFlag = case(SpeedKmH > 1800, "Strong", SpeedKmH > velocityThresholdKmH, "Elevated", "None")
+| extend IsPivot = ASN != PrevAsn
+| extend IsPureStarlink = ASN == starlinkAsn and PrevAsn == starlinkAsn
+| extend DeviceChanged = coalesce(EntraDeviceId != PrevDevice, true)
+| extend OSChanged = coalesce(OSPlatform != PrevOs, true)
+| extend BrowserChanged = coalesce(Browser != PrevBrowser, true)
+| extend UAChanged = coalesce(UA != PrevUa, true)
+| extend Unmanaged = isempty(DeviceTrustType) or coalesce(MdeOnboardingStatus, "") != "Onboarded"
+| extend Trusted = CompliantNorm == "true" and isnotempty(DeviceTrustType) and coalesce(MdeOnboardingStatus, "") == "Onboarded"
+| extend TrustedPrev = PrevCompliant == "true" and isnotempty(PrevTrustType) and coalesce(PrevOnboard, "") == "Onboarded"
+| extend TriageVerdict = case(
+    (IsPivot and (isempty(EntraDeviceId) or Unmanaged)) or ((DeviceChanged or OSChanged or UAChanged) and Unmanaged), "HIGH_SUSPICION",
+    IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev, "LIKELY_BENIGN",
+    IsPivot and not(DeviceChanged) and not(OSChanged), "LOW_SUSPICION",
+    "INVESTIGATE")
+| extend Evidence = strcat("SessionId ", SessionId, " | ASN ", tostring(PrevAsn), " -> ", tostring(ASN), " | IP ", PrevIp, " -> ", IPAddress, " | DeviceChanged=", tostring(DeviceChanged), " | OSChanged=", tostring(OSChanged), " | BrowserChanged=", tostring(BrowserChanged), " | UAChanged=", tostring(UAChanged), " | Speed=", tostring(round(SpeedKmH, 0)), " km/h")
+| project TriageVerdict, AccountUpn, SessionId, PrevTs, Timestamp, HopSeconds, PrevAsn, ASN, PrevIp, IPAddress, EntraDeviceId, MdeDeviceName, MdeOnboardingStatus, DeviceTrustType, IsCompliant, OSPlatform, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, Evidence
+| order by TriageVerdict asc, Timestamp desc

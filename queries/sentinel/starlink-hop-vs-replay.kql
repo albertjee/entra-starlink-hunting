@@ -1,0 +1,72 @@
+// ============================================================================
+// Title:    Starlink Hop vs Session Replay (Sentinel)
+// Severity: Medium
+// MITRE:    T1550.001 Use Alternate Authentication Material: Application Access Token
+//           T1539     Steal Web Session Cookie
+//           T1557     Adversary-in-the-Middle
+// Tables:   SigninLogs, AADNonInteractiveUserSignInLogs, AADUserRiskEvents
+// Params:   lookback, hopWindow, velocityThresholdKmH, starlinkAsn
+// Version:  1.0.0
+// License:  MIT (see LICENSE)
+// Note:     Hunting starter. Velocity is evidence only: LEO gateway hops can look
+//           physically impossible, so velocity never escalates a Starlink hop alone.
+// ============================================================================
+let lookback = 14d;
+let hopWindow = 2h;
+let hopSeconds = tolong(hopWindow / 1s);
+let velocityThresholdKmH = 900.0;
+let starlinkAsn = "14593";
+let signIns = union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+| where TimeGenerated > ago(lookback)
+| where isnotempty(UserPrincipalName)
+| extend DeviceDetail = column_ifexists("DeviceDetail", dynamic(null))
+| extend LocationDetails = column_ifexists("LocationDetails", dynamic(null))
+| extend ASN = tostring(column_ifexists("AutonomousSystemNumber", ""))
+| extend DeviceId = tostring(DeviceDetail.deviceId)
+| extend IsCompliant = tolower(tostring(DeviceDetail.isCompliant))
+| extend IsManaged = tolower(tostring(DeviceDetail.isManaged))
+| extend TrustType = tostring(DeviceDetail.trustType)
+| extend OS = tostring(DeviceDetail.operatingSystem)
+| extend Browser = tostring(DeviceDetail.browser)
+| extend Lat = todouble(LocationDetails.geoCoordinates.latitude)
+| extend Lon = todouble(LocationDetails.geoCoordinates.longitude)
+| project TimeGenerated, UserPrincipalName, CorrelationId, IPAddress, ASN, DeviceId, IsCompliant, IsManaged, TrustType, OS, Browser, UserAgent, Lat, Lon;
+signIns
+| order by UserPrincipalName asc, TimeGenerated asc
+| serialize
+| extend PrevUser = prev(UserPrincipalName), PrevTime = prev(TimeGenerated), PrevIP = prev(IPAddress), PrevASN = prev(ASN), PrevDeviceId = prev(DeviceId), PrevCompliant = prev(IsCompliant), PrevManaged = prev(IsManaged), PrevOS = prev(OS), PrevBrowser = prev(Browser), PrevUA = prev(UserAgent), PrevLat = prev(Lat), PrevLon = prev(Lon)
+| where PrevUser == UserPrincipalName
+| where IPAddress != PrevIP
+| where ASN == starlinkAsn or PrevASN == starlinkAsn
+| extend HopSeconds = datetime_diff("second", TimeGenerated, PrevTime)
+| where HopSeconds between (0 .. hopSeconds)
+| extend dLat = radians(Lat - PrevLat)
+| extend dLon = radians(Lon - PrevLon)
+| extend hav = min_of(1.0, pow(sin(dLat / 2), 2) + cos(radians(PrevLat)) * cos(radians(Lat)) * pow(sin(dLon / 2), 2))
+| extend DistanceKm = 2 * 6371.0 * atan2(sqrt(hav), sqrt(1 - hav))
+| extend SpeedKmH = iff(HopSeconds > 0, DistanceKm / (HopSeconds / 3600.0), real(null))
+| extend VelocityFlag = case(SpeedKmH > 1800, "Strong", SpeedKmH > velocityThresholdKmH, "Elevated", "None")
+| extend IsPivot = ASN != PrevASN
+| extend IsPureStarlink = ASN == starlinkAsn and PrevASN == starlinkAsn
+| extend DeviceChanged = coalesce(DeviceId != PrevDeviceId, true)
+| extend OSChanged = coalesce(OS != PrevOS, true)
+| extend BrowserChanged = coalesce(Browser != PrevBrowser, true)
+| extend UAChanged = coalesce(UserAgent != PrevUA, true)
+| extend Unmanaged = IsManaged != "true"
+| extend Trusted = IsCompliant == "true" and IsManaged == "true"
+| extend TrustedPrev = PrevCompliant == "true" and PrevManaged == "true"
+| join kind=leftouter (
+    AADUserRiskEvents
+    | where TimeGenerated > ago(lookback)
+    | summarize RiskEvents = make_set(RiskEventType) by UserPrincipalName, CorrelationId
+) on UserPrincipalName, CorrelationId
+| extend RiskEvents = coalesce(RiskEvents, dynamic([]))
+| extend StarlinkRiskCorrelated = set_has_element(RiskEvents, "unlikelyTravel") or set_has_element(RiskEvents, "impossibleTravel") or set_has_element(RiskEvents, "tokenIssuerAnomaly")
+| extend TriageVerdict = case(
+    (IsPivot and (isempty(DeviceId) or Unmanaged)) or ((DeviceChanged or OSChanged or UAChanged) and Unmanaged), "HIGH_SUSPICION",
+    IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev, "LIKELY_BENIGN",
+    IsPivot and not(DeviceChanged) and not(OSChanged), "LOW_SUSPICION",
+    "INVESTIGATE")
+| extend Evidence = strcat("ASN ", PrevASN, " -> ", ASN, " | IP ", PrevIP, " -> ", IPAddress, " | DeviceChanged=", tostring(DeviceChanged), " | OSChanged=", tostring(OSChanged), " | Speed=", tostring(round(SpeedKmH, 0)), " km/h | Risk=", tostring(RiskEvents))
+| project TriageVerdict, UserPrincipalName, PrevTime, TimeGenerated, HopSeconds, PrevASN, ASN, PrevIP, IPAddress, DeviceId, IsCompliant, IsManaged, OS, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, StarlinkRiskCorrelated, RiskEvents, Evidence
+| order by TriageVerdict asc, TimeGenerated desc
