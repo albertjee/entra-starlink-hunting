@@ -30,6 +30,10 @@ let SampleSignIns = datatable(AccountUpn:string, SessionId:string, ReportId:stri
     "pivot", "pivot", "pivot-after", 20, "198.51.100.11", int(null), "trusted", 1, 0,
     "escalated", "escalated", "escalated-before", 21, "198.51.100.13", int(null), "trusted", 1, 0,
     "escalated", "escalated", "escalated-after", 20, "192.0.2.13", int(null), "untrusted", 0, 0,
+    "unrelated", "unrelated", "unrelated-before", 21, "198.51.100.16", int(null), "trusted", 1, 0,
+    "unrelated", "unrelated", "unrelated-after", 20, "192.0.2.16", int(null), "untrusted", 0, 0,
+    "missing-os", "missing-os", "missing-os-before", 21, "192.0.2.17", int(null), "offboarded", 1, 0,
+    "missing-os", "missing-os", "missing-os-after", 20, "192.0.2.18", int(null), "offboarded", 1, 0,
     "missing-pivot", "missing-pivot", "missing-pivot-before", 21, "198.51.100.14", int(null), "missing", 1, 0,
     "missing-pivot", "missing-pivot", "missing-pivot-after", 20, "192.0.2.14", int(null), "missing", 1, 0,
     "offboarded-pivot", "offboarded-pivot", "offboarded-before", 21, "198.51.100.15", int(null), "offboarded", 1, 0,
@@ -50,8 +54,8 @@ let SampleSignIns = datatable(AccountUpn:string, SessionId:string, ReportId:stri
     "replay", "replay", "replay-signin", 20, "192.0.2.64", int(null), "trusted", 1, 0,
     "outside", "outside", "outside-signin", 20, "192.0.2.65", int(null), "trusted", 1, 0
 ]
-| extend Timestamp = ago(AgeMinutes * 1m), IsManaged = iff(ReportId == "escalated-after", 0, 1), DeviceTrustType = "AzureAd",
-         OSPlatform = "Windows11", Browser = "Edge", Application = "Example application"
+| extend Timestamp = ago(AgeMinutes * 1m), IsManaged = iff(ReportId in ("escalated-after", "unrelated-after"), 0, 1), DeviceTrustType = "AzureAd",
+         OSPlatform = iff(ReportId == "missing-os-before", "", "Windows11"), Browser = "Edge", Application = "Example application"
 | project-away AgeMinutes;
 let FixtureSignInsWithAsn = SampleSignIns | project-rename NetworkAutonomousSystemNumber = NativeAsn;
 let FixtureSignIns = SampleSignIns | project-away NativeAsn;
@@ -69,7 +73,9 @@ let FixtureAlertEvidence = datatable(AlertId:string, AccountUpn:string, DeviceId
     "alert-impacted", "IMPacted", "mde-untrusted", "Impacted", 19,
     "alert-case-account", "CASE-ALERT", "", "Impacted", 19,
     "alert-case-account", "CaSe-ALERT", "", "Impacted", 19,
-    "alert-account-only", "escalated", "", "Impacted", 19,
+    "alert-escalated-device", "escalated", "mde-untrusted", "Impacted", 19,
+    "alert-wrong-device", "unrelated", "mde-trusted", "Impacted", 19,
+    "alert-old-device", "unrelated", "mde-untrusted", "Impacted", 14400,
     "alert-temporal", "temporal", "", "Impacted", 149,
     "alert-temporal", "temporal", "mde-untrusted", "Related", 149,
     "alert-temporal", "", "mde-untrusted", "Impacted", 149,
@@ -111,7 +117,7 @@ $checks = @(
         File = 'starlink-device-posture-hunt.kql'
         Key = 'ReportId'
         SignInTable = 'FixtureSignInsWithAsn'
-        Projection = '| project ReportId, TriageVerdict, Escalate, AlertCount'
+        Projection = '| project ReportId, TriageVerdict, Escalate, AlertCount, ImpactedAlertCount'
         Expected = [ordered]@{
             'v4-before' = @($benign, $false)
             'v4-after' = @($benign, $false)
@@ -120,7 +126,10 @@ $checks = @(
             'v6-before' = @($benign, $false)
             'v6-after' = @($benign, $false)
             'pivot-before' = @($low, $false)
-            'escalated-after' = @($high, $true)
+            'escalated-after' = @($high, $true, 1, 1)
+            'unrelated-after' = @($high, $false, 1, 0)
+            'missing-os-before' = @($investigate, $false)
+            'missing-os-after' = @($investigate, $false)
             'missing-pivot-after' = @($investigate, $false)
             'offboarded-after' = @($high, $false)
             'native-before' = @($benign, $false)
@@ -133,20 +142,22 @@ $checks = @(
             'unknown-device-signin' = @($investigate, $false)
             'travel-signin' = @($investigate, $false)
             'replay-signin' = @($investigate, $false)
-            'outside-signin' = @($investigate, $false)
+            'outside-signin' = @($benign, $false, 0)
         }
     }
     @{
         File = 'same-session-ip-hop-xdr.kql'
         Key = 'ReportId'
         SignInTable = 'FixtureSignInsWithAsn'
-        Projection = '| project ReportId, TriageVerdict, Escalate, AlertCount'
+        Projection = '| project ReportId, TriageVerdict, Escalate, AlertCount, ImpactedAlertCount'
         Expected = [ordered]@{
             'v4-after' = @($benign, $false)
             'case-alert-after' = @($investigate, $false, 1)
             'v6-after' = @($benign, $false)
             'pivot-after' = @($low, $false)
-            'escalated-after' = @($high, $true)
+            'escalated-after' = @($high, $true, 1, 1)
+            'unrelated-after' = @($high, $false, 1, 0)
+            'missing-os-after' = @($investigate, $false)
             'missing-pivot-after' = @($investigate, $false)
             'offboarded-after' = @($high, $false)
             'native-after' = @($benign, $false)
@@ -210,6 +221,10 @@ foreach ($check in $checks) {
             } elseif ($expected.Count -gt 2) {
                 $passed = $passed -and ([string]$row.AlertCount) -eq ([string]$expected[2])
                 $detail += ", Alerts=$($row.AlertCount)"
+                if ($expected.Count -gt 3) {
+                    $passed = $passed -and ([string]$row.ImpactedAlertCount) -eq ([string]$expected[3])
+                    $detail += ", Impacted alerts=$($row.ImpactedAlertCount)"
+                }
             }
         }
         if (-not $passed) { $failures++ }

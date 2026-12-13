@@ -9,8 +9,8 @@ Updated December 13, 2026.
 - **Git state:** `main` is at `21e259a`, three commits ahead of the local `origin/main` reference at `1d05bd4`. The sample test and handoff updates are uncommitted.
 - **Local CI checks:** Run `pwsh -NoProfile -File ./tests/Validate-KqlPack.ps1` for the pack checks and `pwsh -NoProfile -File ./tests/Test-EntraSetupSafety.ps1` for mocked setup write checks.
 - **Live Sentinel validation (2026-12-13, after review fixes):** All 38 schema checks passed in one Log Analytics test workspace. Both Sentinel hunts and the persistence audit executed and returned zero matches.
-- **Synthetic Sentinel validation:** All 24 checks passed in the test workspace's query engine, including equal-timestamp audit ordering.
-- **Defender XDR synthetic validation:** All 37 checks passed in Log Analytics via `ValidateXdrSamples`, including mixed-case alert and session matching, alert timing, and device posture during pivots. Live Defender schema, telemetry coverage, and custom detection eligibility remain pending.
+- **Synthetic Sentinel validation:** All 30 checks passed in Log Analytics, including unlinked risk and interleaved sign-ins.
+- **Defender XDR synthetic validation:** All 42 checks passed in Log Analytics via `ValidateXdrSamples`, including stale alerts, wrong-device evidence, and missing prior OS. Live Defender schema, telemetry coverage, and custom detection eligibility remain pending.
 
 ## Resume with Defender XDR
 
@@ -43,7 +43,7 @@ docs/                           conditional-access-blueprint.md, soc-triage-play
 Setup-EntraLogAnalytics.ps1     workspace setup, schema checks, live counts, synthetic validation
 tests/Validate-KqlPack.ps1      static checks
 tests/Validate-SentinelSample.ps1  11 synthetic cases per Sentinel hunt and one audit check
-tests/Validate-XdrSample.ps1     37 synthetic checks across the three Defender XDR hunts
+tests/Validate-XdrSample.ps1     42 synthetic checks across the three Defender XDR hunts
 .github/workflows/validate.yml  CI runs the validator on push and PR
 ```
 
@@ -51,7 +51,7 @@ tests/Validate-XdrSample.ps1     37 synthetic checks across the three Defender X
 
 - **Posture over location.** Starlink ASN 14593 is the anchor. Verdicts depend on device posture, not geography.
 - **Four verdicts:** `HIGH_SUSPICION`, `LOW_SUSPICION`, `LIKELY_BENIGN`, `INVESTIGATE`. Rules are deterministic.
-- **Escalation:** `Escalate = true` only for `HIGH_SUSPICION` with at least one alert or correlated risk event.
+- **Escalation:** `Escalate = true` requires `HIGH_SUSPICION` with either an exact Sentinel risk correlation or timely Defender XDR impacted-device evidence for the account.
 - **Velocity is evidence only.** LEO gateway hops can look physically impossible, so velocity never escalates alone.
 - **Schema separation:** Sentinel uses string ASN and `DeviceDetail`. XDR uses integer ASN and `AccountUpn` and `EntraIdDeviceId`. The validator enforces this for `sentinel/` and `defender-xdr/`. `preflight/` is excluded on purpose.
 - **Blueprint policy:** travelers are excluded from IP and geo blocks only. Posture, MFA, and risk controls still apply.
@@ -82,7 +82,7 @@ Keep launchers that pin Albert's tenant, subscription, or workspace in the Git-i
 | --- | --- |
 | `Preflight` | All required fields `OK`, including sign-in outcomes and AuditLogs fields |
 | `ValidateQueries` | Two hunts and one persistence audit executed. The original run returned zero matches. |
-| `ValidateSamples` | 22 `PASS` rows across the two Sentinel hunts and one persistence audit check |
+| `ValidateSamples` | 30 `PASS` rows across two Sentinel hunts and two persistence audit checks |
 
 For a fresh setup, `Apply` configures tenant-wide interactive, non-interactive, audit, and user risk log export. The first setup hit HTTP 409 until Albert registered `Microsoft.Insights` on the Azure subscription. Once it showed `Registered`, rerunning `Apply` succeeded. Azure context is established in Albert's PowerShell session.
 

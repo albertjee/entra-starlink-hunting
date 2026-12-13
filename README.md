@@ -16,8 +16,8 @@ Start with the platform your SOC uses for sign-in investigations. Detection engi
 
 | Validation | Evidence available |
 | --- | --- |
-| Sentinel | One Log Analytics workspace passed 38 schema checks and 24 synthetic checks, including audit ordering for tied sign-in timestamps. Two live hunts and the persistence audit ran and returned zero matches. |
-| Defender XDR synthetic | All 37 cases passed in Log Analytics, including mixed-case account matching, alert timing, and missing inventory during network pivots. |
+| Sentinel | One Log Analytics workspace passed 38 schema checks and all 30 synthetic checks. Two live hunts and the persistence audit ran and returned zero matches. |
+| Defender XDR synthetic | All 42 cases passed in Log Analytics, including stale alerts, wrong-device evidence, and missing prior OS. |
 | Defender XDR live | Native schema, telemetry coverage, and custom detection eligibility await validation in a Defender tenant. Starlink classification requires native ASN data or maintained AS14593 prefixes. |
 
 1. **Run the static checks.** Open PowerShell 7 at the repository root.
@@ -38,11 +38,11 @@ Start with the platform your SOC uses for sign-in investigations. Detection engi
      -WorkspaceName $workspaceName
    ```
 
-   Check that all required schema fields report `OK`, all three live queries complete, and the expanded synthetic suite reports 24 `PASS` rows. The live queries can complete with zero matches.
+   Check that all required schema fields report `OK`, all three live queries complete, and the expanded synthetic suite reports 30 `PASS` rows. The live queries can complete with zero matches.
 
 3. **Validate Defender XDR.** If you have Advanced Hunting access, run both XDR preflight blocks before running the three hunts. Check network coverage against known Starlink activity. Follow the [live preflight instructions](#live-getschema-preflight).
 
-   If Defender XDR is unavailable, use the same Log Analytics workspace to run the expanded synthetic XDR suite. Expect 37 `PASS` rows. Live Defender validation still requires a Defender tenant.
+   If Defender XDR is unavailable, use the same Log Analytics workspace to run the expanded synthetic XDR suite. Expect 42 `PASS` rows. Live Defender validation still requires a Defender tenant.
 
    ```powershell
    $context = Get-AzContext
@@ -98,7 +98,7 @@ flowchart LR
 Preflight (getschema) -> confirm columns and types in the tenant
   -> pair sign-ins per user or session -> posture + ASN + velocity (evidence)
   -> correlate alerts by account and time -> TriageVerdict
-  -> Escalate=true or replay evidence: contain promptly and audit persistence
+  -> Escalate=true or independently verified replay evidence: contain promptly and audit persistence
   -> Uncorroborated HIGH_SUSPICION: verify promptly; contain if denied or unresolved
   -> LOW_SUSPICION / INVESTIGATE: verify and follow the SOC triage playbook
   -> LIKELY_BENIGN: spot-check, dismiss to tune baseline
@@ -138,7 +138,7 @@ entra-starlink-hunting/
 | [verify-xdr-schema.kql](queries/preflight/verify-xdr-schema.kql)                          | Defender XDR | `getschema` check of XDR columns and types, plus a value probe for guarded fields                                      | `EntraIdSignInEvents`, `DeviceInfo`, `AlertInfo`, `AlertEvidence`                 | Advanced Hunting; Security Reader or higher       |
 | [starlink-hop-vs-replay.kql](queries/sentinel/starlink-hop-vs-replay.kql)                 | Sentinel     | Pairs Starlink hops per user, scores ASN, device, OS, velocity, and correlated Entra risk                              | `SigninLogs`, `AADNonInteractiveUserSignInLogs`, `AADUserRiskEvents`              | Log Analytics Reader; Entra ID P2 for risk events |
 | [same-session-ip-hop-sentinel.kql](queries/sentinel/same-session-ip-hop-sentinel.kql)     | Sentinel     | Same-session IP change, works without Starlink                                                                         | `SigninLogs`, `AADNonInteractiveUserSignInLogs`, `AADUserRiskEvents`              | Log Analytics Reader; Entra ID P2 for risk events |
-| [starlink-device-posture-hunt.kql](queries/defender-xdr/starlink-device-posture-hunt.kql) | Defender XDR | Starlink sign-ins enriched with device inventory and posture, with per-account alert counts                            | `EntraIdSignInEvents`, `DeviceInfo`, `AlertEvidence`                              | Advanced Hunting; Security Reader or higher       |
+| [starlink-device-posture-hunt.kql](queries/defender-xdr/starlink-device-posture-hunt.kql) | Defender XDR | Starlink sign-ins enriched with device inventory, posture, and alerts near each sign-in | `EntraIdSignInEvents`, `DeviceInfo`, `AlertEvidence` | Advanced Hunting; Security Reader or higher |
 | [starlink-alert-correlation.kql](queries/defender-xdr/starlink-alert-correlation.kql)     | Defender XDR | Joins `AlertEvidence` to `AlertInfo` on `AlertId`, correlates by `AccountUpn` with Starlink posture and MDE onboarding | `EntraIdSignInEvents`, `DeviceInfo`, `AlertEvidence`, `AlertInfo`                 | Advanced Hunting; Security Reader or higher       |
 | [same-session-ip-hop-xdr.kql](queries/defender-xdr/same-session-ip-hop-xdr.kql)           | Defender XDR | Same-`SessionId` IP change with posture comparison                                                                     | `EntraIdSignInEvents`, `DeviceInfo`, `AlertEvidence`                              | Advanced Hunting; Security Reader or higher       |
 | [post-hop-persistence-audit.kql](queries/remediation/post-hop-persistence-audit.kql)      | Sentinel     | Successful persistence operations within 2 hours after a suspicious hop, matched by actor or target                    | `SigninLogs`, `AADNonInteractiveUserSignInLogs`, `AuditLogs`                      | Log Analytics Reader                              |
@@ -191,7 +191,8 @@ Each query declares its parameters at the top.
 | `velocityThresholdKmH`                     | `900.0`                                                | Elevated velocity flag. Above 1800 km/h shows `Strong`. Evidence only.               |
 | `starlinkIPv4Ranges`, `starlinkIPv6Ranges` | `[]` (XDR)                                             | Current AS14593 BGP prefixes for XDR tenants without native ASN data                 |
 | `idleGapSeconds`                           | `1800`                                                 | Sentinel same-session fallback key idle gap                                          |
-| `correlationWindow`                        | `2h`                                                   | Alert-to-sign-in time window in the alert correlation query                          |
+| `correlationWindow`                         | `2h`                                                   | Defender XDR alert evidence window on either side of a sign-in |
+| `unlinkedRiskWindow`                        | `2h`                                                   | Sentinel window around either sign-in for risk events with no correlation ID |
 | `persistenceWindow`                        | `2h`                                                   | Post-hop persistence audit window                                                    |
 
 > **Velocity alone never escalates a Starlink hop.** LEO gateway hops can look physically impossible.
@@ -203,7 +204,7 @@ Tune against your own baseline before alerting.
 - **Sentinel:** `AutonomousSystemNumber` is compared as a string. Device fields come from `DeviceDetail`. Location comes from `LocationDetails.geoCoordinates`.
 - **Defender XDR:** `EntraIdSignInEvents` uses `EntraIdDeviceId` and integer values for `IsCompliant` and `IsManaged`. `IncidentId` in alert correlation is optional. Use `AlertId` to locate the alert when incident information is unavailable.
 - **Incomplete device evidence:** A missing MDE inventory match does not establish that a device is unmanaged. Check Entra management and compliance fields independently and investigate unknown posture.
-- **Authentication outcome:** Hunts and persistence hop selection use successful sign-ins. Use the original sign-in logs to investigate blocked or failed attempts. Sentinel checks risk event correlation IDs for both sign-ins, and missing IDs keep an otherwise low-risk result in `INVESTIGATE`.
+- **Authentication outcome:** Hunts and persistence hop selection use successful sign-ins. Use the original sign-in logs to investigate blocked or failed attempts. Sentinel checks exact risk correlation for both sign-ins. Missing sign-in correlation IDs or nearby same-user risk events with no correlation ID keep an otherwise low-risk result in `INVESTIGATE`. Nearby unlinked risk cannot trigger escalation on its own.
 - **DeviceInfo:** deduplicated with `summarize arg_max(Timestamp, ...) by AadDeviceId` over `lookback`, then left-joined on `EntraIdDeviceId == AadDeviceId`.
 - **Latitude, Longitude, UserAgent:** read with `column_ifexists` and guarded with `todouble`, `tostring`, and `isnotnull`. Never assumed numeric.
 - **Schema drift:** optional fields use `column_ifexists()`, so a missing column degrades the signal rather than breaking the query.
@@ -225,7 +226,7 @@ The validator performs **static checks only**:
 
 Treat a passing result as evidence of repository integrity. Use tenant preflight to verify schema compatibility and run each hunt against representative data to validate detection behavior before deployment.
 
-CI also runs [the setup safety checks](tests/Test-EntraSetupSafety.ps1) with mocked Azure calls. They verify that `Preview` and `Apply -WhatIf` issue zero writes, repeated setup reuses the configuration, and mismatched targets stop setup.
+CI also runs [the setup safety checks](tests/Test-EntraSetupSafety.ps1) with mocked Azure calls. They verify that both writes request confirmation by default, `Preview` and `Apply -WhatIf` issue zero writes, repeated setup reuses the configuration, and mismatched targets stop setup.
 
 ## MITRE ATT&CK coverage
 

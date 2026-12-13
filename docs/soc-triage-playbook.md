@@ -36,7 +36,7 @@ flowchart TD
 
 ## Field meanings
 
-- **`Escalate`.** For `HIGH_SUSPICION`, the sign-in hunts require a counted alert or risk event. The alert-correlation hunt requires impacted-device evidence that matches the sign-in account and device within the configured time window.
+- **`Escalate`.** For `HIGH_SUSPICION`, Sentinel requires a risk event linked by correlation ID. Defender XDR requires alert evidence that matches the account and impacted device within the configured time window. Nearby risk without a correlation ID and account-only alerts provide investigation context.
 - **`AlertCount`.** Defender XDR counts distinct account alerts in the lookback window. Sentinel counts Entra risk events correlated to either sign-in. A counted event disqualifies `LIKELY_BENIGN` in these hunts.
 - **`HighRiskReplayIndicator` (Sentinel).** Flags `anomalousToken` or `tokenIssuerAnomaly`. Either event disqualifies `LIKELY_BENIGN`.
 - `PivotNearby` (XDR posture hunt) contributes to the verdict. `StarlinkRiskCorrelated` (Sentinel hop) summarizes travel and replay evidence.
@@ -50,14 +50,14 @@ For immediate escalation, confirm that one alert evidence row identifies both th
 | Untrusted Starlink sign-in matches an impacted device in the alert evidence for that account | `HIGH_SUSPICION` | Contain now. Revoke sessions and tokens. Hunt persistence. |
 | Untrusted Starlink sign-in shares the account and time window, without matching impacted-device evidence | `HIGH_SUSPICION` | Verify promptly. Contain if the user denies the activity, verification leaves it unresolved, or replay evidence is present. |
 | Missing posture evidence and no confirmed untrusted sign-in | `INVESTIGATE` | Collect device and sign-in evidence before deciding. |
-| Replay-type alert (anomalous token, AiTM, session cookie) | `INVESTIGATE` | Revoke tokens as a precaution. Check sign-in timeline. Escalate to Tier 2. |
+| Replay-type alert (anomalous token, AiTM, session cookie) | `INVESTIGATE` | Check the sign-in timeline and escalate to Tier 2. Contain promptly when corroborated. |
 | Non-travel High or Critical alert on a trusted device | `INVESTIGATE` | Review the alert evidence and assess its impact independently of device posture. |
 | Travel alert on a trusted device, no replay indicator | `LIKELY_BENIGN` | Spot-check. Dismiss to tune baseline after confirmation. |
 | Other alert on a trusted device | `LOW_SUSPICION` | Verify with user. Dismiss if confirmed. |
 
 ## Dismissal vs. revocation
 
-Record the evidence for each response decision. Confirm legitimate activity before dismissal. Contain immediately for an escalated verdict or replay indicator. For an uncorroborated high verdict, contact the user promptly and contain if the user denies the sign-in or verification leaves it unresolved.
+Record the evidence for each response decision. Confirm legitimate activity before dismissal. Contain immediately for an escalated verdict or independently verified replay evidence. Corroborate a replay indicator by matching it to the investigated sign-in, device, or session in the event timeline. For an uncorroborated high verdict, contact the user promptly and contain if the user denies the sign-in or verification leaves it unresolved.
 
 | Situation | Dismiss (baseline tuning) | Revoke and hunt |
 |---|---|---|
@@ -65,18 +65,20 @@ Record the evidence for each response decision. Confirm legitimate activity befo
 | `LOW_SUSPICION`, user confirms failover | Yes | No |
 | `HIGH_SUSPICION`, escalated | No | Yes, immediately |
 | `HIGH_SUSPICION`, without escalation | No | Yes if denied or unresolved after prompt verification |
-| `INVESTIGATE`, unexplained | No | Yes, if a replay indicator exists |
-| Replay-type alert, any verdict | No | Yes, as a precaution |
+| `INVESTIGATE`, unexplained | No | Yes, when replay evidence is corroborated |
+| Replay-type alert, any verdict | No | Verify its link to the investigated activity, then contain if corroborated |
+
+The table covers session revocation and evidence collection. Account disablement requires a separate incident lead decision based on evidence of active compromise.
 
 ## HIGH_SUSPICION
 
 1. Review `Evidence` for network, IP, device, and OS changes. Check whether the verdict is escalated or includes a replay indicator.
-2. Contact the user through a known out-of-band channel. If escalation or replay evidence is present, start containment immediately and contact the user in parallel.
+2. Contact the user through a known out-of-band channel. If `Escalate = true` or replay evidence has been corroborated, start containment immediately and contact the user in parallel.
 3. For an uncorroborated high verdict, contain if the user denies the sign-in or prompt verification leaves the activity unresolved. Use these containment steps:
    - Revoke all sessions and refresh tokens for the user.
    - Reset the password through secure reset, and re-register phishing-resistant MFA.
-   - Disable the user if compromise is confirmed or unclear.
-4. Run `queries/remediation/post-hop-persistence-audit.kql` for the hop time and the 2 hours after it.
+   - Escalate any account disablement to the incident lead. Record the evidence of active compromise and the approval before disabling the account.
+4. Run `queries/remediation/post-hop-persistence-audit.kql` and filter the results to the incident account and `HopTime`. The query matches audit events within `persistenceWindow` after each candidate hop.
 5. Review the audit event IDs, results, and actor or target relationships. Confirm that a successful change belongs to the incident before removing its artifact or changing permissions.
 6. Do not dismiss the Entra risk until containment is complete.
 
@@ -89,7 +91,7 @@ Record the evidence for each response decision. Confirm legitimate activity befo
 ## LIKELY_BENIGN
 
 1. Spot-check one or two rows against the user's normal pattern.
-2. Dismiss the risk event if the device is managed and compliant and the pattern matches prior activity.
+2. Review any risk event separately. Dismiss it only after corroborating that it describes the verified legitimate activity.
 3. Record the pattern in baseline notes so future hops are recognized faster.
 
 ## INVESTIGATE
@@ -97,7 +99,7 @@ Record the evidence for each response decision. Confirm legitimate activity befo
 1. Pull the full sign-in timeline for the user for the lookback period.
 2. Check device inventory for recent enrollment or join changes.
 3. Check whether a new device or browser appeared in the same window.
-4. Escalate to Tier 2 if unresolved within one business day. Move to the HIGH_SUSPICION path if any indicator appears.
+4. Escalate to Tier 2 if unresolved within one business day. Move to the HIGH_SUSPICION path if evidence meets the high-suspicion criteria or corroborates replay.
 
 ## Evidence to collect
 
@@ -113,7 +115,7 @@ Close the case after confirming legitimate activity or completing containment, r
 
 ## Do not
 
-- Do not add an IP or geo exclusion as a fix for a Starlink alert.
+- Keep broad IP or geography exclusions out of Starlink alert response. Use the scoped traveler policy in the [Conditional Access blueprint](conditional-access-blueprint.md#traveler-exclusion-from-ip-geo-blocks) when access requirements justify an exception.
 - Do not dismiss a risk event or alert without confirmation.
 - Do not treat an empty persistence audit as proof of safety.
 - Do not treat a clean static validation as proof that the queries run in your tenant.

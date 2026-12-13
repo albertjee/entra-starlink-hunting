@@ -40,10 +40,18 @@ let FixtureSignIns = datatable(Interactive:bool, UserPrincipalName:string,
     true,  "blocked-attempt",   "blocked-old",  "session-blocked","192.0.2.10", "14593", "device-k", true,  0.0,
     false, "blocked-attempt",   "blocked-new",  "session-blocked","198.51.100.10","7922","device-l", false, 0.0,
     true,  "missing-correlation", "",         "session-missing","192.0.2.11", "14593", "device-m", true,  0.0,
-    false, "missing-correlation", "",         "session-missing","198.51.100.11","14593","device-m", true,  0.0
+    false, "missing-correlation", "",         "session-missing","198.51.100.11","14593","device-m", true,  0.0,
+    true,  "unlinked-nearby", "near-old", "near", "192.0.2.12", "14593", "device-n", true, 0.0,
+    false, "unlinked-nearby", "near-new", "near", "198.51.100.12", "14593", "device-n", true, 0.0,
+    true,  "unlinked-stale", "stale-old", "stale", "192.0.2.13", "14593", "device-o", true, 0.0,
+    false, "unlinked-stale", "stale-new", "stale", "198.51.100.13", "14593", "device-o", true, 0.0,
+    true,  "interleaved", "interleaved-first", "primary", "192.0.2.14", "14593", "device-p", true, 0.0,
+    false, "interleaved", "interleaved-middle", "other", "192.0.2.14", "14593", "device-p", true, 0.0,
+    false, "interleaved", "interleaved-last", "primary", "198.51.100.14", "14593", "device-p", true, 0.0
 ]
 // Sign-in ingestion is later than the audit activity. Compare actual activity times.
-| extend CreatedDateTime = iff(Interactive, ago(11m), ago(10m)), TimeGenerated = ago(5m),
+| extend CreatedDateTime = case(CorrelationId == "interleaved-first", ago(12m),
+         CorrelationId == "interleaved-middle" or Interactive, ago(11m), ago(10m)), TimeGenerated = ago(5m),
          AppId = "sample-app", UserAgent = "sample-browser", UserId = strcat("subject-", UserPrincipalName)
 | extend ResultType = case(Interactive, "0", UserPrincipalName == "blocked-attempt", "Failure", "Success")
 | extend DeviceDetail = bag_pack("deviceId", DeviceId, "isManaged", Managed, "isCompliant", Managed,
@@ -62,9 +70,11 @@ let FixtureRiskEvents = datatable(UserPrincipalName:string, CorrelationId:string
     "travel-risk",       "travel-new",         "mcasImpossibleTravel",
     "shared-correlation", "shared-id",        "anomalousToken",
     "blocked-attempt",   "blocked-new",       "anomalousToken",
-    "missing-correlation", "",               "anomalousToken"
+    "missing-correlation", "",               "anomalousToken",
+    "unlinked-nearby", "",                   "anomalousToken",
+    "unlinked-stale", "",                    "anomalousToken"
 ]
-| extend TimeGenerated = ago(9m);
+| extend TimeGenerated = iff(UserPrincipalName == "unlinked-stale", ago(4h), ago(9m));
 let FixtureAudit = datatable(Id:string, Result:string, ActorName:string, ActorId:string, TargetName:string, TargetId:string)
 [
     "admin-target", "success", "admin", "admin-id", "risk-correlated", "subject-risk-correlated",
@@ -92,6 +102,9 @@ $expected = [ordered]@{
     'shared-correlation' = @{ Verdict = 'HIGH_SUSPICION'; Escalate = $true; AlertCount = 1 }
     'blocked-attempt'   = @{ Verdict = $null }
     'missing-correlation' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0 }
+    'unlinked-nearby' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0; Replay = $false; Unlinked = $true }
+    'unlinked-stale' = @{ Verdict = 'LIKELY_BENIGN'; Escalate = $false; AlertCount = 0; Replay = $false; Unlinked = $false }
+    'interleaved' = @{ Verdict = 'LIKELY_BENIGN'; Escalate = $false; AlertCount = 0; CheckPair = $true }
 }
 $queryNames = @('starlink-hop-vs-replay.kql', 'same-session-ip-hop-sentinel.kql')
 $failures = 0
@@ -103,7 +116,7 @@ foreach ($queryName in $queryNames) {
         $hunt = $hunt -creplace '\bSigninLogs\b', 'FixtureInteractive' -creplace
             '\bAADNonInteractiveUserSignInLogs\b', 'FixtureNonInteractive' -creplace
             '\bAADUserRiskEvents\b', 'FixtureRiskEvents'
-        $query = $fixture, $hunt, '| project UserPrincipalName, TriageVerdict, Escalate, AlertCount, VelocityFlag, HighRiskReplayIndicator' -join "`n"
+        $query = $fixture, $hunt, '| project UserPrincipalName, TriageVerdict, Escalate, AlertCount, VelocityFlag, HighRiskReplayIndicator, HasNearbyUnlinkedRisk, HopSeconds' -join "`n"
         $result = Invoke-AzOperationalInsightsQuery -WorkspaceId $WorkspaceId -Query $query -DefaultProfile $AzContext
         if ($result.Error) {
             throw "Log Analytics returned an incomplete result. $($result.Error)"
@@ -128,7 +141,12 @@ foreach ($queryName in $queryNames) {
                 ([string]$row.Escalate) -eq ([string]$case.Escalate) -and
                 ([string]$row.AlertCount) -eq ([string]$case.AlertCount) -and
                 (-not $case.Velocity -or $row.VelocityFlag -eq $case.Velocity) -and
-                (-not $case.ContainsKey('Replay') -or ([string]$row.HighRiskReplayIndicator) -eq ([string]$case.Replay))
+                (-not $case.ContainsKey('Replay') -or ([string]$row.HighRiskReplayIndicator) -eq ([string]$case.Replay)) -and
+                (-not $case.ContainsKey('Unlinked') -or ([string]$row.HasNearbyUnlinkedRisk) -eq ([string]$case.Unlinked))
+            if ($case.CheckPair) {
+                $expectedHopSeconds = if ($queryName -eq 'same-session-ip-hop-sentinel.kql') { 120 } else { 60 }
+                $passed = $passed -and $row.HopSeconds -eq $expectedHopSeconds
+            }
             $detail = "Verdict=$($row.TriageVerdict), Escalate=$($row.Escalate), RiskEvents=$($row.AlertCount), Velocity=$($row.VelocityFlag)"
         }
         if (-not $passed) { $failures++ }

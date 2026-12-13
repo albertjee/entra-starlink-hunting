@@ -13,6 +13,7 @@
 //           Escalate = HIGH_SUSPICION with at least one correlated risk event.
 // ============================================================================
 let lookback = 14d;
+let unlinkedRiskWindow = 2h;
 let hopWindow = 2h;
 let hopSeconds = tolong(hopWindow / 1s);
 let velocityThresholdKmH = 900.0;
@@ -22,6 +23,11 @@ let riskBySignIn = AADUserRiskEvents
 | where TimeGenerated > ago(lookback) and isnotempty(CorrelationId) and isnotempty(UserPrincipalName)
 | extend UserPrincipalName = tolower(UserPrincipalName)
 | summarize RiskEventCount = count(), RiskEvents = make_set(RiskEventType) by UserPrincipalName, CorrelationId;
+let unlinkedRisk = AADUserRiskEvents
+| where TimeGenerated > ago(lookback) and isempty(CorrelationId) and isnotempty(UserPrincipalName)
+| project UserPrincipalName = tolower(UserPrincipalName), RiskTime = TimeGenerated
+| mv-expand RiskBucket = range(bin(RiskTime - unlinkedRiskWindow, unlinkedRiskWindow),
+    bin(RiskTime + unlinkedRiskWindow, unlinkedRiskWindow), unlinkedRiskWindow) to typeof(datetime);
 let signIns = union isfuzzy=true
     (SigninLogs
         | extend DeviceDetail = parse_json(column_ifexists("DeviceDetail", dynamic(null))),
@@ -43,9 +49,19 @@ let signIns = union isfuzzy=true
 | extend Lat = todouble(LocationDetails.geoCoordinates.latitude)
 | extend Lon = todouble(LocationDetails.geoCoordinates.longitude)
 | project TimeGenerated, SignInTime, UserPrincipalName, CorrelationId, IPAddress, ASN, DeviceId, IsCompliant, IsManaged, TrustType, OS, Browser, UserAgent, Lat, Lon;
+let nearbyRisk = signIns
+| distinct UserPrincipalName, SignInTime
+| extend RiskBucket = bin(SignInTime, unlinkedRiskWindow)
+| join kind=inner (unlinkedRisk) on UserPrincipalName, RiskBucket
+| where RiskTime between ((SignInTime - unlinkedRiskWindow) .. (SignInTime + unlinkedRiskWindow))
+| summarize by UserPrincipalName, SignInTime
+| extend HasUnlinkedRisk = true;
 signIns
+| join kind=leftouter (nearbyRisk) on UserPrincipalName, SignInTime
+// This account-level hunt compares adjacent successful events across sign-in feeds.
 | order by UserPrincipalName asc, SignInTime asc, CorrelationId asc
 | serialize
+| extend PrevHasUnlinkedRisk = prev(HasUnlinkedRisk)
 | extend PrevUser = prev(UserPrincipalName), PrevTime = prev(SignInTime), PrevCorrelationId = prev(CorrelationId), PrevIP = prev(IPAddress), PrevASN = prev(ASN), PrevDeviceId = prev(DeviceId), PrevCompliant = prev(IsCompliant), PrevManaged = prev(IsManaged), PrevOS = prev(OS), PrevBrowser = prev(Browser), PrevUA = prev(UserAgent), PrevLat = prev(Lat), PrevLon = prev(Lon)
 | where PrevUser == UserPrincipalName
 | where IPAddress != PrevIP
@@ -67,6 +83,7 @@ signIns
 | extend Unmanaged = IsManaged == "false"
 | extend Trusted = IsCompliant == "true" and IsManaged == "true"
 | extend TrustedPrev = PrevCompliant == "true" and PrevManaged == "true"
+| extend HasNearbyUnlinkedRisk = coalesce(HasUnlinkedRisk, false) or coalesce(PrevHasUnlinkedRisk, false)
 | join kind=leftouter (riskBySignIn) on UserPrincipalName, CorrelationId
 | join kind=leftouter (
     riskBySignIn
@@ -78,11 +95,11 @@ signIns
 | extend StarlinkRiskCorrelated = set_has_element(RiskEvents, "unlikelyTravel") or set_has_element(RiskEvents, "mcasImpossibleTravel") or set_has_element(RiskEvents, "impossibleTravel") or HighRiskReplayIndicator
 | extend TriageVerdict = case(
     (IsPivot and (isempty(DeviceId) or Unmanaged)) or ((DeviceChanged or OSChanged or UAChanged) and Unmanaged), "HIGH_SUSPICION",
-    isempty(DeviceId) or isempty(OS) or isempty(PrevDeviceId) or isempty(ASN) or isempty(PrevASN) or isempty(CorrelationId) or isempty(PrevCorrelationId), "INVESTIGATE",
+    HasNearbyUnlinkedRisk or isempty(DeviceId) or isempty(OS) or isempty(PrevDeviceId) or isempty(ASN) or isempty(PrevASN) or isempty(CorrelationId) or isempty(PrevCorrelationId), "INVESTIGATE",
     IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev and AlertCount == 0, "LIKELY_BENIGN",
     IsPivot and not(DeviceChanged) and not(OSChanged) and Trusted and TrustedPrev and AlertCount == 0, "LOW_SUSPICION",
     "INVESTIGATE")
 | extend Escalate = TriageVerdict == "HIGH_SUSPICION" and AlertCount > 0
 | extend Evidence = strcat("ASN ", PrevASN, " -> ", ASN, " | IP ", PrevIP, " -> ", IPAddress, " | DeviceChanged=", tostring(DeviceChanged), " | OSChanged=", tostring(OSChanged), " | Speed=", tostring(round(SpeedKmH, 0)), " km/h | RiskEvents=", tostring(RiskEvents))
-| project TriageVerdict, Escalate, UserPrincipalName, PrevTime, SignInTime, TimeGenerated, HopSeconds, PrevASN, ASN, PrevIP, IPAddress, DeviceId, IsCompliant, IsManaged, OS, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, AlertCount, StarlinkRiskCorrelated, HighRiskReplayIndicator, RiskEvents, Evidence
+| project TriageVerdict, Escalate, UserPrincipalName, PrevTime, SignInTime, TimeGenerated, HopSeconds, PrevASN, ASN, PrevIP, IPAddress, DeviceId, IsCompliant, IsManaged, OS, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, AlertCount, HasNearbyUnlinkedRisk, StarlinkRiskCorrelated, HighRiskReplayIndicator, RiskEvents, Evidence
 | order by TriageVerdict asc, TimeGenerated desc

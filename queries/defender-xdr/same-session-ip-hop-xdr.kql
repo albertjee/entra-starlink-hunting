@@ -13,6 +13,7 @@
 //           missing or non-numeric field degrades to velocity None rather than failing.
 // ============================================================================
 let lookback = 14d;
+let correlationWindow = 2h;
 let velocityThresholdKmH = 900.0;
 let starlinkAsn = 14593;
 // Supply current AS14593 announcements for IP families without native ASN data.
@@ -28,13 +29,16 @@ let classifyNetwork = (ip:string, asn:int) {
 let deviceInventory = DeviceInfo
 | where Timestamp > ago(lookback)
 | where isnotempty(AadDeviceId)
-| summarize arg_max(Timestamp, DeviceName, OnboardingStatus, OSPlatform, OSVersion, ClientVersion, JoinType) by AadDeviceId
+| summarize arg_max(Timestamp, DeviceId, DeviceName, OnboardingStatus, OSPlatform, OSVersion, ClientVersion, JoinType) by AadDeviceId
+| project-rename InventoryDeviceId = DeviceId
 | project-rename DeviceInventoryTime = Timestamp, MdeDeviceName = DeviceName, MdeOnboardingStatus = OnboardingStatus, MdeOSPlatform = OSPlatform, MdeOSVersion = OSVersion, MdeClientVersion = ClientVersion, MdeJoinType = JoinType;
-let alertCounts = AlertEvidence
+let alertEvidence = AlertEvidence
 | where Timestamp > ago(lookback)
-| where isnotempty(AccountUpn)
-| summarize AlertCount = dcount(AlertId) by AccountKey = tolower(AccountUpn);
-EntraIdSignInEvents
+| where isnotempty(AccountUpn) and isnotempty(AlertId)
+| project AccountKey = tolower(AccountUpn), AlertTime = Timestamp, AlertId, EvidenceDeviceId = DeviceId, EvidenceRole
+| mv-expand AlertBucket = range(bin(AlertTime - correlationWindow, correlationWindow),
+    bin(AlertTime + correlationWindow, correlationWindow), correlationWindow) to typeof(datetime);
+let signIns = EntraIdSignInEvents
 | where Timestamp > ago(lookback) and ErrorCode == 0
 | where isnotempty(SessionId) and isnotempty(AccountUpn) and isnotempty(IPAddress)
 | extend AccountKey = tolower(AccountUpn)
@@ -44,7 +48,8 @@ EntraIdSignInEvents
 | extend Lat = todouble(column_ifexists("Latitude", ""))
 | extend Lon = todouble(column_ifexists("Longitude", ""))
 | join kind=leftouter (deviceInventory) on $left.EntraIdDeviceId == $right.AadDeviceId
-| project-away AadDeviceId
+| project-away AadDeviceId;
+let candidates = signIns
 | order by AccountKey asc, SessionId asc, Timestamp asc, ReportId asc
 | serialize
 | extend PrevAccount = prev(AccountKey), PrevSession = prev(SessionId), PrevNetwork = prev(NetworkClass), PrevTs = prev(Timestamp), PrevIp = prev(IPAddress), PrevAsn = prev(ASN), PrevDevice = prev(EntraIdDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser), PrevUa = prev(UA), PrevLat = prev(Lat), PrevLon = prev(Lon), PrevCompliant = prev(IsCompliant), PrevManaged = prev(IsManaged), PrevTrustType = prev(DeviceTrustType), PrevOnboard = prev(MdeOnboardingStatus)
@@ -61,22 +66,31 @@ EntraIdSignInEvents
 | extend IsPivot = coalesce(ASN > 0 and PrevAsn > 0 and ASN != PrevAsn, false)
                     or (NetworkClass != "Unknown" and PrevNetwork != "Unknown" and NetworkClass != PrevNetwork)
 | extend IsPureStarlink = NetworkClass == "Starlink" and PrevNetwork == "Starlink"
-| extend DeviceChanged = coalesce(EntraIdDeviceId != PrevDevice, true)
-| extend OSChanged = coalesce(OSPlatform != PrevOs, true)
-| extend BrowserChanged = coalesce(Browser != PrevBrowser, true)
-| extend UAChanged = coalesce(UA != PrevUa, true)
+| extend DeviceChanged = isnotempty(EntraIdDeviceId) and isnotempty(PrevDevice) and EntraIdDeviceId != PrevDevice
+| extend OSChanged = isnotempty(OSPlatform) and isnotempty(PrevOs) and OSPlatform != PrevOs
+| extend BrowserChanged = isnotempty(Browser) and isnotempty(PrevBrowser) and Browser != PrevBrowser
+| extend UAChanged = isnotempty(UA) and isnotempty(PrevUa) and UA != PrevUa
 | extend Unmanaged = IsManaged == 0 or (isnotempty(MdeOnboardingStatus) and MdeOnboardingStatus != "Onboarded")
 | extend Trusted = coalesce(IsCompliant == 1 and IsManaged == 1 and isnotempty(DeviceTrustType) and coalesce(MdeOnboardingStatus, "") == "Onboarded", false)
-| extend TrustedPrev = coalesce(PrevCompliant == 1 and PrevManaged == 1 and isnotempty(PrevTrustType) and coalesce(PrevOnboard, "") == "Onboarded", false)
-| join kind=leftouter (alertCounts) on AccountKey
-| extend AlertCount = coalesce(AlertCount, 0)
+| extend TrustedPrev = coalesce(PrevCompliant == 1 and PrevManaged == 1 and isnotempty(PrevTrustType) and coalesce(PrevOnboard, "") == "Onboarded", false);
+let alertCounts = signIns
+| project AccountKey, ReportId, Timestamp, InventoryDeviceId, AlertBucket = bin(Timestamp, correlationWindow)
+| join kind=inner (alertEvidence) on AccountKey, AlertBucket
+| where AlertTime between ((Timestamp - correlationWindow) .. (Timestamp + correlationWindow))
+| extend Impacted = isnotempty(InventoryDeviceId) and InventoryDeviceId == EvidenceDeviceId and EvidenceRole =~ "Impacted"
+| summarize HasImpactedEvidence = max(iff(Impacted, 1, 0)) by AccountKey, ReportId, Timestamp, AlertId
+| summarize AlertCount = count(), ImpactedAlertCount = sum(HasImpactedEvidence)
+    by AccountKey, ReportId, Timestamp;
+candidates
+| join kind=leftouter (alertCounts) on AccountKey, ReportId, Timestamp
+| extend AlertCount = coalesce(AlertCount, 0), ImpactedAlertCount = coalesce(ImpactedAlertCount, 0)
 | extend TriageVerdict = case(
     (IsPivot or DeviceChanged or OSChanged or UAChanged) and Unmanaged, "HIGH_SUSPICION",
-    isempty(EntraIdDeviceId) or isempty(OSPlatform) or isempty(PrevDevice) or NetworkClass == "Unknown" or PrevNetwork == "Unknown", "INVESTIGATE",
+    isempty(EntraIdDeviceId) or isempty(OSPlatform) or isempty(PrevOs) or isempty(PrevDevice) or NetworkClass == "Unknown" or PrevNetwork == "Unknown", "INVESTIGATE",
     IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev and AlertCount == 0, "LIKELY_BENIGN",
     IsPivot and not(DeviceChanged) and not(OSChanged) and Trusted and TrustedPrev and AlertCount == 0, "LOW_SUSPICION",
     "INVESTIGATE")
-| extend Escalate = TriageVerdict == "HIGH_SUSPICION" and AlertCount > 0
+| extend Escalate = TriageVerdict == "HIGH_SUSPICION" and ImpactedAlertCount > 0
 | extend Evidence = strcat("SessionId ", SessionId, " | ASN ", tostring(PrevAsn), " -> ", tostring(ASN), " | Network ", PrevNetwork, " -> ", NetworkClass, " | IP ", PrevIp, " -> ", IPAddress, " | DeviceChanged=", tostring(DeviceChanged), " | OSChanged=", tostring(OSChanged), " | BrowserChanged=", tostring(BrowserChanged), " | UAChanged=", tostring(UAChanged), " | Speed=", tostring(round(SpeedKmH, 0)), " km/h | Alerts=", tostring(AlertCount))
-| project TriageVerdict, Escalate, AccountUpn, SessionId, PrevTs, Timestamp, ReportId, HopSeconds, PrevAsn, ASN, PrevNetwork, NetworkClass, PrevIp, IPAddress, EntraIdDeviceId, MdeDeviceName, MdeOnboardingStatus, DeviceTrustType, IsCompliant, OSPlatform, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, AlertCount, Evidence
+| project TriageVerdict, Escalate, AccountUpn, SessionId, PrevTs, Timestamp, ReportId, HopSeconds, PrevAsn, ASN, PrevNetwork, NetworkClass, PrevIp, IPAddress, EntraIdDeviceId, MdeDeviceName, MdeOnboardingStatus, DeviceTrustType, IsCompliant, OSPlatform, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, AlertCount, ImpactedAlertCount, Evidence
 | order by TriageVerdict asc, Timestamp desc

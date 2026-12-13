@@ -9,11 +9,12 @@
 // Version:  1.0.0
 // License:  MIT (see LICENSE)
 // Note:     Device-posture-first. Each Starlink (AS14593) sign-in is enriched with the
-//           latest DeviceInfo record and classified by posture. AlertCount is the number
-//           of distinct alerts for the account in lookback. Any alert disqualifies
-//           LIKELY_BENIGN. Alert detail lives in starlink-alert-correlation.kql.
+//           latest DeviceInfo record and classified by posture. AlertCount counts distinct
+//           alerts within correlationWindow. Escalation requires matching impacted-device
+//           evidence in the same window. Alert detail lives in starlink-alert-correlation.kql.
 // ============================================================================
 let lookback = 14d;
+let correlationWindow = 2h;
 let hopWindow = 2h;
 let hopSeconds = tolong(hopWindow / 1s);
 let starlinkAsn = 14593;
@@ -30,20 +31,24 @@ let classifyNetwork = (ip:string, asn:int) {
 let deviceInventory = DeviceInfo
 | where Timestamp > ago(lookback)
 | where isnotempty(AadDeviceId)
-| summarize arg_max(Timestamp, DeviceName, OnboardingStatus, OSPlatform, OSVersion, ClientVersion, JoinType) by AadDeviceId
+| summarize arg_max(Timestamp, DeviceId, DeviceName, OnboardingStatus, OSPlatform, OSVersion, ClientVersion, JoinType) by AadDeviceId
+| project-rename InventoryDeviceId = DeviceId
 | project-rename DeviceInventoryTime = Timestamp, MdeDeviceName = DeviceName, MdeOnboardingStatus = OnboardingStatus, MdeOSPlatform = OSPlatform, MdeOSVersion = OSVersion, MdeClientVersion = ClientVersion, MdeJoinType = JoinType;
-let alertCounts = AlertEvidence
+let alertEvidence = AlertEvidence
 | where Timestamp > ago(lookback)
-| where isnotempty(AccountUpn)
-| summarize AlertCount = dcount(AlertId) by AccountKey = tolower(AccountUpn);
-EntraIdSignInEvents
+| where isnotempty(AccountUpn) and isnotempty(AlertId)
+| project AccountKey = tolower(AccountUpn), AlertTime = Timestamp, AlertId, EvidenceDeviceId = DeviceId, EvidenceRole
+| mv-expand AlertBucket = range(bin(AlertTime - correlationWindow, correlationWindow),
+    bin(AlertTime + correlationWindow, correlationWindow), correlationWindow) to typeof(datetime);
+let signIns = EntraIdSignInEvents
 | where Timestamp > ago(lookback) and ErrorCode == 0
 | where isnotempty(AccountUpn) and isnotempty(IPAddress)
 | extend AccountKey = tolower(AccountUpn)
 | extend ASN = toint(column_ifexists("NetworkAutonomousSystemNumber", int(null)))
 | extend NetworkClass = classifyNetwork(IPAddress, ASN)
 | join kind=leftouter (deviceInventory) on $left.EntraIdDeviceId == $right.AadDeviceId
-| project-away AadDeviceId
+| project-away AadDeviceId;
+let candidates = signIns
 | order by AccountKey asc, Timestamp asc, ReportId asc
 | serialize
 | extend PrevAccount = prev(AccountKey), PrevTs = prev(Timestamp), PrevAsn = prev(ASN), PrevNetwork = prev(NetworkClass), PrevDevice = prev(EntraIdDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser)
@@ -52,8 +57,9 @@ EntraIdSignInEvents
 | extend NextWithin = coalesce(NextAccount == AccountKey and (datetime_diff("second", NextTs, Timestamp) between (0 .. hopSeconds)), false)
 | extend PivotNearby = (PrevWithin and PrevNetwork == "Other") or (NextWithin and NextNetwork == "Other")
 | extend UnknownNetworkNearby = (PrevWithin and PrevNetwork == "Unknown") or (NextWithin and NextNetwork == "Unknown")
-| extend DeviceChanged = coalesce(PrevWithin and PrevDevice != EntraIdDeviceId, false)
-| extend OsBrowserDiverged = coalesce(PrevWithin and (PrevOs != OSPlatform or PrevBrowser != Browser), false)
+| extend DeviceChanged = PrevWithin and isnotempty(PrevDevice) and isnotempty(EntraIdDeviceId) and PrevDevice != EntraIdDeviceId
+| extend OsBrowserDiverged = PrevWithin and ((isnotempty(PrevOs) and isnotempty(OSPlatform) and PrevOs != OSPlatform)
+                          or (isnotempty(PrevBrowser) and isnotempty(Browser) and PrevBrowser != Browser))
 | extend PostureState = case(
     IsManaged == 0, "Unmanaged",
     isnotempty(MdeOnboardingStatus) and MdeOnboardingStatus != "Onboarded", "NotMdeOnboarded",
@@ -61,17 +67,26 @@ EntraIdSignInEvents
     IsCompliant == 0, "Noncompliant",
     isempty(MdeOnboardingStatus) or isnull(IsManaged) or isnull(IsCompliant) or isempty(DeviceTrustType), "Unknown",
     "Trusted")
-| where NetworkClass == "Starlink"
-| join kind=leftouter (alertCounts) on AccountKey
-| extend AlertCount = coalesce(AlertCount, 0)
+| where NetworkClass == "Starlink";
+let alertCounts = signIns
+| project AccountKey, ReportId, Timestamp, InventoryDeviceId, AlertBucket = bin(Timestamp, correlationWindow)
+| join kind=inner (alertEvidence) on AccountKey, AlertBucket
+| where AlertTime between ((Timestamp - correlationWindow) .. (Timestamp + correlationWindow))
+| extend Impacted = isnotempty(InventoryDeviceId) and InventoryDeviceId == EvidenceDeviceId and EvidenceRole =~ "Impacted"
+| summarize HasImpactedEvidence = max(iff(Impacted, 1, 0)) by AccountKey, ReportId, Timestamp, AlertId
+| summarize AlertCount = count(), ImpactedAlertCount = sum(HasImpactedEvidence)
+    by AccountKey, ReportId, Timestamp;
+candidates
+| join kind=leftouter (alertCounts) on AccountKey, ReportId, Timestamp
+| extend AlertCount = coalesce(AlertCount, 0), ImpactedAlertCount = coalesce(ImpactedAlertCount, 0)
 | extend Unmanaged = PostureState in ("NotMdeOnboarded", "Unmanaged")
 | extend TriageVerdict = case(
     (PivotNearby and Unmanaged) or ((DeviceChanged or OsBrowserDiverged) and Unmanaged), "HIGH_SUSPICION",
-    isempty(EntraIdDeviceId) or isempty(OSPlatform) or UnknownNetworkNearby, "INVESTIGATE",
+    isempty(EntraIdDeviceId) or isempty(OSPlatform) or (PrevWithin and isempty(PrevOs)) or UnknownNetworkNearby, "INVESTIGATE",
     PostureState == "Trusted" and not(PivotNearby) and not(DeviceChanged) and not(OsBrowserDiverged) and AlertCount == 0, "LIKELY_BENIGN",
     PostureState == "Trusted" and PivotNearby and not(DeviceChanged) and not(OsBrowserDiverged) and AlertCount == 0, "LOW_SUSPICION",
     "INVESTIGATE")
-| extend Escalate = TriageVerdict == "HIGH_SUSPICION" and AlertCount > 0
+| extend Escalate = TriageVerdict == "HIGH_SUSPICION" and ImpactedAlertCount > 0
 | extend Evidence = strcat("ASN ", tostring(PrevAsn), " -> ", tostring(ASN), " | PreviousNetwork=", PrevNetwork, " | Posture=", PostureState, " | MDE=", coalesce(MdeOnboardingStatus, "NotInInventory"), " | Pivot=", tostring(PivotNearby), " | DeviceChanged=", tostring(DeviceChanged), " | OsBrowserDiverged=", tostring(OsBrowserDiverged), " | Alerts=", tostring(AlertCount))
-| project TriageVerdict, Escalate, Timestamp, ReportId, AccountUpn, IPAddress, ASN, NetworkClass, EntraIdDeviceId, MdeDeviceName, MdeOnboardingStatus, MdeOSPlatform, MdeOSVersion, MdeJoinType, DeviceTrustType, IsCompliant, OSPlatform, Browser, Application, SessionId, PostureState, PivotNearby, DeviceChanged, OsBrowserDiverged, AlertCount, Evidence
+| project TriageVerdict, Escalate, Timestamp, ReportId, AccountUpn, IPAddress, ASN, NetworkClass, EntraIdDeviceId, MdeDeviceName, MdeOnboardingStatus, MdeOSPlatform, MdeOSVersion, MdeJoinType, DeviceTrustType, IsCompliant, OSPlatform, Browser, Application, SessionId, PostureState, PivotNearby, DeviceChanged, OsBrowserDiverged, AlertCount, ImpactedAlertCount, Evidence
 | order by TriageVerdict asc, Timestamp desc

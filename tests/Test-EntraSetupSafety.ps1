@@ -1,4 +1,6 @@
 #Requires -Version 7.0
+param([switch] $CheckDefaultConfirmation)
+
 $ErrorActionPreference = 'Stop'
 $setup = Join-Path (Split-Path -Parent $PSScriptRoot) 'Setup-EntraLogAnalytics.ps1'
 $target = @{
@@ -32,6 +34,26 @@ function Invoke-AzRestMethod {
     $content = @{ properties = @{ workspaceId = $state.Destination; logs = @($logs) } } | ConvertTo-Json -Depth 5
     @{ StatusCode = 200; Content = $content }
 }
+
+if ($CheckDefaultConfirmation) {
+    $ConfirmPreference = 'High'
+    foreach ($workspaceExists in $false, $true) {
+        if ($workspaceExists) {
+            $state.Workspace = [pscustomobject]@{ Name = $target.WorkspaceName; ResourceId = '/workspace/example' }
+        }
+        try {
+            & $setup @target -Mode Apply
+            throw 'Expected Apply to request confirmation.'
+        } catch {
+            if ($_.Exception.Message -notmatch 'NonInteractive' -or $state.Writes.Count) { throw }
+        }
+    }
+    'Both writes require confirmation at the default preference.'
+    return
+}
+
+& (Join-Path $PSHOME 'pwsh') -NoProfile -NonInteractive -File $PSCommandPath -CheckDefaultConfirmation
+if ($LASTEXITCODE -ne 0) { throw 'Default confirmation check failed.' }
 
 & $setup @target | Out-Null
 & $setup @target -Mode Apply -WhatIf

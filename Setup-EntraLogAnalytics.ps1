@@ -6,14 +6,15 @@ Routes Microsoft Entra logs to Log Analytics for this pack's Sentinel queries.
 Preview prints the requested setup without contacting Azure. Apply creates or
 reuses a workspace in an existing resource group and adds a tenant diagnostic
 setting. Preflight runs the repository's schema query against the workspace.
-Use Apply with -WhatIf to inspect the Azure changes without making either write.
+Apply requests confirmation for workspace creation and tenant log export.
+Use Apply with -WhatIf to inspect both operations without making either write.
 Apply includes UserRiskEvents by default because both Sentinel hunts require it.
 ValidateQueries runs the Sentinel hunts and persistence audit, returning
 only their result counts or errors. Sign in with Connect-AzAccount first.
 ValidateSamples tests both Sentinel hunts and the persistence audit with synthetic data.
 ValidateXdrSamples tests the Defender XDR hunt logic with synthetic data in Log Analytics.
 #>
-[CmdletBinding(SupportsShouldProcess)]
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
 param(
     [Parameter(Mandatory)] [guid] $TenantId,
     [Parameter(Mandatory)] [guid] $SubscriptionId,
