@@ -1,0 +1,81 @@
+// ============================================================================
+// Title:    Preflight: Defender XDR Schema Verification
+// Severity: Informational
+// Tables:   AADSignInEventsBeta, DeviceInfo, AlertInfo, AlertEvidence
+// Purpose:  Confirm exact column names and types the XDR queries depend on.
+//           Run block 1 first, then block 2 as its own query.
+// Output:   Block 1: one row per expected column.
+//           Status: OK | MISSING (required) | OPTIONAL_MISSING | TYPE_MISMATCH
+//           ExpectedType "any" means the query guards the value (tostring, todouble,
+//           isnotnull, or column_ifexists) rather than assuming a type.
+// Version:  1.0.0
+// License:  MIT (see LICENSE)
+// Note:     Migration: Microsoft is moving Entra sign-in data to EntraIdSignInEvents.
+//           This check covers AADSignInEventsBeta only. If your tenant has both,
+//           verify EntraIdSignInEvents with the same method and keep sources consistent.
+//           This is a live check. Repository scripts cannot run it.
+// ============================================================================
+let expected = datatable(TableName:string, ColumnName:string, ExpectedType:string, Required:bool)
+[
+    "AADSignInEventsBeta", "Timestamp", "datetime", true,
+    "AADSignInEventsBeta", "AccountUpn", "string", true,
+    "AADSignInEventsBeta", "AccountObjectId", "string", false,
+    "AADSignInEventsBeta", "IPAddress", "string", true,
+    "AADSignInEventsBeta", "EntraDeviceId", "string", true,
+    "AADSignInEventsBeta", "NetworkAutonomousSystemNumber", "int", true,
+    "AADSignInEventsBeta", "IsCompliant", "any", true,
+    "AADSignInEventsBeta", "DeviceTrustType", "string", true,
+    "AADSignInEventsBeta", "OSPlatform", "string", true,
+    "AADSignInEventsBeta", "Browser", "string", true,
+    "AADSignInEventsBeta", "Application", "string", true,
+    "AADSignInEventsBeta", "SessionId", "string", true,
+    "AADSignInEventsBeta", "UserAgent", "string", false,
+    "AADSignInEventsBeta", "Latitude", "any", false,
+    "AADSignInEventsBeta", "Longitude", "any", false,
+    "DeviceInfo", "Timestamp", "datetime", true,
+    "DeviceInfo", "AadDeviceId", "string", true,
+    "DeviceInfo", "DeviceName", "string", true,
+    "DeviceInfo", "OnboardingStatus", "string", true,
+    "DeviceInfo", "OSPlatform", "string", true,
+    "DeviceInfo", "OSVersion", "string", true,
+    "DeviceInfo", "ClientVersion", "string", true,
+    "DeviceInfo", "JoinType", "string", true,
+    "AlertInfo", "Timestamp", "datetime", true,
+    "AlertInfo", "AlertId", "string", true,
+    "AlertInfo", "IncidentId", "string", true,
+    "AlertInfo", "Title", "string", true,
+    "AlertInfo", "Category", "string", true,
+    "AlertInfo", "Severity", "string", true,
+    "AlertInfo", "ServiceSource", "string", true,
+    "AlertEvidence", "Timestamp", "datetime", true,
+    "AlertEvidence", "AlertId", "string", true,
+    "AlertEvidence", "AccountUpn", "string", true,
+    "AlertEvidence", "EntityType", "string", false
+];
+let actual = union isfuzzy=true
+    (AADSignInEventsBeta | getschema | extend TableName = "AADSignInEventsBeta"),
+    (DeviceInfo | getschema | extend TableName = "DeviceInfo"),
+    (AlertInfo | getschema | extend TableName = "AlertInfo"),
+    (AlertEvidence | getschema | extend TableName = "AlertEvidence")
+| project TableName, ColumnName, ActualType = ColumnType;
+expected
+| join kind=leftouter actual on TableName, ColumnName
+| extend Status = case(
+    isempty(ActualType) and Required, "MISSING",
+    isempty(ActualType), "OPTIONAL_MISSING",
+    ExpectedType != "any" and ActualType != ExpectedType, "TYPE_MISMATCH",
+    "OK")
+| project TableName, ColumnName, ExpectedType, ActualType, Required, Status
+| order by Status asc, TableName asc, ColumnName asc;
+// ---- Block 2 (run as its own query): value probe for guarded fields ----
+AADSignInEventsBeta
+| where Timestamp > ago(1d)
+| take 5000
+| summarize
+    RowsSampled = count(),
+    LatitudeNonNull = countif(isnotnull(todouble(column_ifexists("Latitude", "")))),
+    LongitudeNonNull = countif(isnotnull(todouble(column_ifexists("Longitude", "")))),
+    UserAgentNonEmpty = countif(isnotempty(tostring(column_ifexists("UserAgent", "")))),
+    SessionIdNonEmpty = countif(isnotempty(tostring(SessionId))),
+    EntraDeviceIdNonEmpty = countif(isnotempty(EntraDeviceId)),
+    AsnPresent = countif(toint(NetworkAutonomousSystemNumber) > 0)

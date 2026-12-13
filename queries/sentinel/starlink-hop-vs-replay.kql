@@ -10,6 +10,7 @@
 // License:  MIT (see LICENSE)
 // Note:     Hunting starter. Velocity is evidence only: LEO gateway hops can look
 //           physically impossible, so velocity never escalates a Starlink hop alone.
+//           Escalate = HIGH_SUSPICION with at least one correlated risk event.
 // ============================================================================
 let lookback = 14d;
 let hopWindow = 2h;
@@ -43,8 +44,8 @@ signIns
 | extend dLat = radians(Lat - PrevLat)
 | extend dLon = radians(Lon - PrevLon)
 | extend hav = min_of(1.0, pow(sin(dLat / 2), 2) + cos(radians(PrevLat)) * cos(radians(Lat)) * pow(sin(dLon / 2), 2))
-| extend DistanceKm = 2 * 6371.0 * atan2(sqrt(hav), sqrt(1 - hav))
-| extend SpeedKmH = iff(HopSeconds > 0, DistanceKm / (HopSeconds / 3600.0), real(null))
+| extend DistanceKm = iff(isnotnull(Lat) and isnotnull(Lon) and isnotnull(PrevLat) and isnotnull(PrevLon), 2 * 6371.0 * atan2(sqrt(hav), sqrt(1 - hav)), real(null))
+| extend SpeedKmH = iff(isnotnull(DistanceKm) and HopSeconds > 0, DistanceKm / (HopSeconds / 3600.0), real(null))
 | extend VelocityFlag = case(SpeedKmH > 1800, "Strong", SpeedKmH > velocityThresholdKmH, "Elevated", "None")
 | extend IsPivot = ASN != PrevASN
 | extend IsPureStarlink = ASN == starlinkAsn and PrevASN == starlinkAsn
@@ -58,15 +59,19 @@ signIns
 | join kind=leftouter (
     AADUserRiskEvents
     | where TimeGenerated > ago(lookback)
-    | summarize RiskEvents = make_set(RiskEventType) by UserPrincipalName, CorrelationId
+    | summarize RiskEventCount = count(), RiskEvents = make_set(RiskEventType) by UserPrincipalName, CorrelationId
 ) on UserPrincipalName, CorrelationId
+| extend AlertCount = coalesce(RiskEventCount, 0)
 | extend RiskEvents = coalesce(RiskEvents, dynamic([]))
-| extend StarlinkRiskCorrelated = set_has_element(RiskEvents, "unlikelyTravel") or set_has_element(RiskEvents, "impossibleTravel") or set_has_element(RiskEvents, "tokenIssuerAnomaly")
+| extend HighRiskReplayIndicator = set_has_element(RiskEvents, "anomalousToken") or set_has_element(RiskEvents, "tokenIssuerAnomaly")
+| extend StarlinkRiskCorrelated = set_has_element(RiskEvents, "unlikelyTravel") or set_has_element(RiskEvents, "impossibleTravel") or HighRiskReplayIndicator
 | extend TriageVerdict = case(
     (IsPivot and (isempty(DeviceId) or Unmanaged)) or ((DeviceChanged or OSChanged or UAChanged) and Unmanaged), "HIGH_SUSPICION",
-    IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev, "LIKELY_BENIGN",
-    IsPivot and not(DeviceChanged) and not(OSChanged), "LOW_SUSPICION",
+    isempty(DeviceId) or isempty(OS) or isempty(PrevDeviceId) or isempty(ASN) or isempty(PrevASN), "INVESTIGATE",
+    IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev and not(HighRiskReplayIndicator), "LIKELY_BENIGN",
+    IsPivot and not(DeviceChanged) and not(OSChanged) and not(HighRiskReplayIndicator), "LOW_SUSPICION",
     "INVESTIGATE")
-| extend Evidence = strcat("ASN ", PrevASN, " -> ", ASN, " | IP ", PrevIP, " -> ", IPAddress, " | DeviceChanged=", tostring(DeviceChanged), " | OSChanged=", tostring(OSChanged), " | Speed=", tostring(round(SpeedKmH, 0)), " km/h | Risk=", tostring(RiskEvents))
-| project TriageVerdict, UserPrincipalName, PrevTime, TimeGenerated, HopSeconds, PrevASN, ASN, PrevIP, IPAddress, DeviceId, IsCompliant, IsManaged, OS, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, StarlinkRiskCorrelated, RiskEvents, Evidence
+| extend Escalate = TriageVerdict == "HIGH_SUSPICION" and AlertCount > 0
+| extend Evidence = strcat("ASN ", PrevASN, " -> ", ASN, " | IP ", PrevIP, " -> ", IPAddress, " | DeviceChanged=", tostring(DeviceChanged), " | OSChanged=", tostring(OSChanged), " | Speed=", tostring(round(SpeedKmH, 0)), " km/h | RiskEvents=", tostring(RiskEvents))
+| project TriageVerdict, Escalate, UserPrincipalName, PrevTime, TimeGenerated, HopSeconds, PrevASN, ASN, PrevIP, IPAddress, DeviceId, IsCompliant, IsManaged, OS, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, AlertCount, StarlinkRiskCorrelated, HighRiskReplayIndicator, RiskEvents, Evidence
 | order by TriageVerdict asc, TimeGenerated desc

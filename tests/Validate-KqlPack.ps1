@@ -2,6 +2,10 @@
 <#
 .SYNOPSIS
     Validates structure, KQL schema separation, and relative links for entra-starlink-hunting.
+.DESCRIPTION
+    Static checks only: required files, placeholder hygiene, Sentinel vs. Defender XDR
+    schema isolation, and README links. It does not execute KQL, prove KQL syntax, or
+    replace live getschema checks. Run queries/preflight/*.kql in a tenant for that.
 #>
 [CmdletBinding()]
 param(
@@ -30,9 +34,12 @@ function Assert-Check([bool]$Condition, [string]$PassMessage, [string]$FailMessa
 $requiredFiles = @(
     "README.md",
     "LICENSE",
+    "queries/preflight/verify-sentinel-schema.kql",
+    "queries/preflight/verify-xdr-schema.kql",
     "queries/sentinel/starlink-hop-vs-replay.kql",
     "queries/sentinel/same-session-ip-hop-sentinel.kql",
     "queries/defender-xdr/starlink-device-posture-hunt.kql",
+    "queries/defender-xdr/starlink-alert-correlation.kql",
     "queries/defender-xdr/same-session-ip-hop-xdr.kql",
     "queries/remediation/post-hop-persistence-audit.kql",
     "docs/conditional-access-blueprint.md",
@@ -58,6 +65,7 @@ foreach ($kql in $kqlFiles) {
 }
 
 # 3. Sentinel vs. Defender XDR schema isolation
+# queries/preflight/*.kql are intentionally excluded: they inspect both schemas by design.
 $sentinelFiles = Get-ChildItem -Path (Join-Path $RepoRoot "queries/sentinel") -Filter "*.kql" -File -ErrorAction SilentlyContinue
 $xdrOnlyTokens = @('\bAADSignInEventsBeta\b', '\bAccountUpn\b', '\bEntraDeviceId\b', '\bNetworkAutonomousSystemNumber\b')
 
@@ -91,6 +99,8 @@ if (Test-Path -LiteralPath $readmePath -PathType Leaf) {
     }
 }
 
+Write-Host "`nREMINDER: These checks are static (structure, placeholders, schema isolation, links)." -ForegroundColor Yellow
+Write-Host "They do not execute KQL or prove syntax. Run queries/preflight/*.kql with getschema in a tenant before deploying." -ForegroundColor Yellow
 Write-Host "`nValidation Summary: $passed passed, $($failures.Count) failed." -ForegroundColor Cyan
 if ($failures.Count -gt 0) {
     throw "KQL Pack validation failed with $($failures.Count) error(s)."

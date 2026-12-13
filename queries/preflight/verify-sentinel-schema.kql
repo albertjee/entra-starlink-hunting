@@ -1,0 +1,55 @@
+// ============================================================================
+// Title:    Preflight: Sentinel Schema Verification
+// Severity: Informational
+// Tables:   SigninLogs, AADNonInteractiveUserSignInLogs, AADUserRiskEvents
+// Purpose:  Confirm the columns the Sentinel queries depend on exist in this
+//           workspace with the expected type. Run it before deploying rules.
+// Output:   One row per expected column.
+//           Status: OK | MISSING (required) | OPTIONAL_MISSING | TYPE_MISMATCH
+//           ExpectedType "any" means the query converts the value with tostring().
+// Version:  1.0.0
+// License:  MIT (see LICENSE)
+// Note:     This is a live check. Repository scripts cannot run it. If a table
+//           returns no rows, confirm the diagnostic setting for that log category.
+// ============================================================================
+let expected = datatable(TableName:string, ColumnName:string, ExpectedType:string, Required:bool)
+[
+    "SigninLogs", "TimeGenerated", "datetime", true,
+    "SigninLogs", "UserPrincipalName", "string", true,
+    "SigninLogs", "CorrelationId", "string", true,
+    "SigninLogs", "IPAddress", "string", true,
+    "SigninLogs", "AutonomousSystemNumber", "any", true,
+    "SigninLogs", "SessionId", "string", false,
+    "SigninLogs", "DeviceDetail", "dynamic", true,
+    "SigninLogs", "LocationDetails", "dynamic", true,
+    "SigninLogs", "UserAgent", "string", true,
+    "SigninLogs", "AppId", "string", true,
+    "AADNonInteractiveUserSignInLogs", "TimeGenerated", "datetime", true,
+    "AADNonInteractiveUserSignInLogs", "UserPrincipalName", "string", true,
+    "AADNonInteractiveUserSignInLogs", "CorrelationId", "string", true,
+    "AADNonInteractiveUserSignInLogs", "IPAddress", "string", true,
+    "AADNonInteractiveUserSignInLogs", "AutonomousSystemNumber", "any", true,
+    "AADNonInteractiveUserSignInLogs", "SessionId", "string", false,
+    "AADNonInteractiveUserSignInLogs", "DeviceDetail", "dynamic", true,
+    "AADNonInteractiveUserSignInLogs", "LocationDetails", "dynamic", true,
+    "AADNonInteractiveUserSignInLogs", "UserAgent", "string", true,
+    "AADNonInteractiveUserSignInLogs", "AppId", "string", true,
+    "AADUserRiskEvents", "TimeGenerated", "datetime", true,
+    "AADUserRiskEvents", "UserPrincipalName", "string", true,
+    "AADUserRiskEvents", "CorrelationId", "string", true,
+    "AADUserRiskEvents", "RiskEventType", "string", true
+];
+let actual = union isfuzzy=true
+    (SigninLogs | getschema | extend TableName = "SigninLogs"),
+    (AADNonInteractiveUserSignInLogs | getschema | extend TableName = "AADNonInteractiveUserSignInLogs"),
+    (AADUserRiskEvents | getschema | extend TableName = "AADUserRiskEvents")
+| project TableName, ColumnName, ActualType = ColumnType;
+expected
+| join kind=leftouter actual on TableName, ColumnName
+| extend Status = case(
+    isempty(ActualType) and Required, "MISSING",
+    isempty(ActualType), "OPTIONAL_MISSING",
+    ExpectedType != "any" and ActualType != ExpectedType, "TYPE_MISMATCH",
+    "OK")
+| project TableName, ColumnName, ExpectedType, ActualType, Required, Status
+| order by Status asc, TableName asc, ColumnName asc

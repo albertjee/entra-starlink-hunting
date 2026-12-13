@@ -9,10 +9,12 @@
 // Version:  1.0.0
 // License:  MIT (see LICENSE)
 // Note:     Finds high-risk persistence operations within persistenceWindow after a
-//           multi-ASN hop. An empty result is not proof of safety; review AuditLogs manually.
+//           suspicious hop. A suspicious hop is an IP change within hopWindow where
+//           the ASN changes with Starlink involved, or the new sign-in is unmanaged.
+//           An empty result is not proof of safety; review AuditLogs manually.
 //
-// Defender XDR variant (verify in your tenant; Entra audit events may not be
-// present in CloudAppEvents):
+// XDR CloudAppEvents reference (commented; verify in your tenant, because Entra
+// audit events may not appear in CloudAppEvents):
 //   Time:      Timestamp
 //   Actor:     AccountObjectId / AccountDisplayName
 //   ActionType in ("User registered security info", "Admin registered security info",
@@ -29,15 +31,19 @@ let suspiciousHops = union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInL
 | where TimeGenerated > ago(lookback)
 | where isnotempty(UserPrincipalName)
 | extend ASN = tostring(column_ifexists("AutonomousSystemNumber", ""))
-| project TimeGenerated, UserPrincipalName, IPAddress, ASN
+| extend DeviceDetail = column_ifexists("DeviceDetail", dynamic(null))
+| extend IsManaged = tolower(tostring(DeviceDetail.isManaged))
+| project TimeGenerated, UserPrincipalName, IPAddress, ASN, IsManaged
 | order by UserPrincipalName asc, TimeGenerated asc
 | serialize
 | extend PrevUser = prev(UserPrincipalName), PrevTime = prev(TimeGenerated), PrevIP = prev(IPAddress), PrevASN = prev(ASN)
-| where PrevUser == UserPrincipalName and IPAddress != PrevIP and ASN != PrevASN
-| where ASN == starlinkAsn or PrevASN == starlinkAsn
+| where PrevUser == UserPrincipalName and IPAddress != PrevIP
 | extend HopSeconds = datetime_diff("second", TimeGenerated, PrevTime)
 | where HopSeconds between (0 .. hopSeconds)
-| project UserPrincipalName, HopTime = TimeGenerated, HopFrom = PrevASN, HopTo = ASN;
+| extend MultiAsnHop = ASN != PrevASN and (ASN == starlinkAsn or PrevASN == starlinkAsn)
+| extend UnmanagedHop = IsManaged != "true"
+| where MultiAsnHop or UnmanagedHop
+| project UserPrincipalName, HopTime = TimeGenerated, HopFrom = PrevASN, HopTo = ASN, HopReason = case(MultiAsnHop and UnmanagedHop, "MultiAsn+Unmanaged", MultiAsnHop, "MultiAsn", "Unmanaged");
 let persistenceEvents = AuditLogs
 | where TimeGenerated > ago(lookback)
 | where OperationName in (persistenceOps)
@@ -46,6 +52,6 @@ let persistenceEvents = AuditLogs
 suspiciousHops
 | join kind=inner (persistenceEvents) on $left.UserPrincipalName == $right.Actor
 | where AuditTime between (HopTime .. (HopTime + persistenceWindow))
-| summarize Operations = make_set(OperationName), OperationCount = count(), FirstAuditTime = min(AuditTime), LastAuditTime = max(AuditTime) by UserPrincipalName, HopTime, HopFrom, HopTo
+| summarize Operations = make_set(OperationName), OperationCount = count(), FirstAuditTime = min(AuditTime), LastAuditTime = max(AuditTime) by UserPrincipalName, HopTime, HopFrom, HopTo, HopReason
 | extend PersistenceFinding = "POST_HOP_PERSISTENCE_OBSERVED"
 | order by HopTime desc

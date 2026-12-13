@@ -1,0 +1,56 @@
+// ============================================================================
+// Title:    Starlink Alert Correlation (Defender XDR)
+// Severity: High
+// MITRE:    T1550.001 Use Alternate Authentication Material: Application Access Token
+//           T1539     Steal Web Session Cookie
+//           T1557     Adversary-in-the-Middle
+// Tables:   AADSignInEventsBeta, DeviceInfo, AlertEvidence, AlertInfo
+// Params:   lookback, correlationWindow, starlinkAsn
+// Version:  1.0.0
+// License:  MIT (see LICENSE)
+// Note:     Joins AlertEvidence to AlertInfo on AlertId, then correlates by AccountUpn
+//           with Starlink sign-ins inside correlationWindow of the alert evidence.
+//           Every row has at least one alert, so HIGH_SUSPICION rows are escalated.
+// ============================================================================
+let lookback = 14d;
+let correlationWindow = 2h;
+let starlinkAsn = 14593;
+let deviceInventory = DeviceInfo
+| where Timestamp > ago(lookback)
+| where isnotempty(AadDeviceId)
+| summarize arg_max(Timestamp, DeviceName, OnboardingStatus, OSPlatform, OSVersion, ClientVersion, JoinType) by AadDeviceId
+| project-rename DeviceInventoryTime = Timestamp, MdeDeviceName = DeviceName, MdeOnboardingStatus = OnboardingStatus, MdeOSPlatform = OSPlatform, MdeOSVersion = OSVersion, MdeClientVersion = ClientVersion, MdeJoinType = JoinType;
+let starlinkSignIns = AADSignInEventsBeta
+| where Timestamp > ago(lookback)
+| where isnotempty(AccountUpn)
+| where toint(NetworkAutonomousSystemNumber) == starlinkAsn
+| join kind=leftouter (deviceInventory) on $left.EntraDeviceId == $right.AadDeviceId
+| extend MdeOnboardingStatus = coalesce(MdeOnboardingStatus, "NotInInventory")
+| extend Trusted = coalesce(tolower(tostring(IsCompliant)) == "true" and isnotempty(DeviceTrustType) and MdeOnboardingStatus == "Onboarded", false)
+| project SignInTime = Timestamp, AccountUpn, IPAddress, EntraDeviceId, MdeOnboardingStatus, Trusted;
+let alerts = AlertEvidence
+| where Timestamp > ago(lookback)
+| where isnotempty(AccountUpn)
+| project AlertId, AccountUpn, EvidenceTime = Timestamp
+| join kind=inner (
+    AlertInfo
+    | where Timestamp > ago(lookback)
+    | project AlertId, IncidentId, Title, Category, Severity, ServiceSource, Timestamp
+) on AlertId
+| summarize FirstEvidence = min(EvidenceTime), Timestamp = min(Timestamp) by AlertId, AccountUpn, IncidentId, Title, Category, Severity, ServiceSource;
+let correlated = alerts
+| join kind=inner (starlinkSignIns) on AccountUpn
+| where SignInTime between ((FirstEvidence - correlationWindow) .. (FirstEvidence + correlationWindow))
+| summarize StarlinkSignInsInWindow = count(), UntrustedStarlinkInWindow = countif(not(Trusted)), NonOnboardedInWindow = countif(MdeOnboardingStatus != "Onboarded"), StarlinkIPs = make_set(IPAddress, 10), EntraDeviceIds = make_set(EntraDeviceId, 10), MdeStatuses = make_set(MdeOnboardingStatus, 5) by AccountUpn, AlertId, IncidentId, Title, Category, Severity, ServiceSource, FirstEvidence, Timestamp;
+correlated
+| extend IsTravelAlert = Title has_any ("impossible travel", "unlikely travel", "atypical travel")
+| extend IsReplayAlert = Title has_any ("anomalous token", "token replay", "adversary-in-the-middle", "aitm", "session cookie")
+| extend TriageVerdict = case(
+    UntrustedStarlinkInWindow > 0, "HIGH_SUSPICION",
+    IsReplayAlert or (Severity in ("High", "Critical") and not(IsTravelAlert)), "INVESTIGATE",
+    IsTravelAlert, "LIKELY_BENIGN",
+    "LOW_SUSPICION")
+| extend Escalate = TriageVerdict == "HIGH_SUSPICION"
+| extend Evidence = strcat("Alert ", AlertId, " (", Title, ") | Severity=", Severity, " | Starlink sign-ins in window=", tostring(StarlinkSignInsInWindow), " | untrusted=", tostring(UntrustedStarlinkInWindow), " | non-onboarded=", tostring(NonOnboardedInWindow), " | IPs=", tostring(StarlinkIPs))
+| project TriageVerdict, Escalate, AccountUpn, AlertId, IncidentId, Title, Category, Severity, ServiceSource, Timestamp, FirstEvidence, StarlinkSignInsInWindow, UntrustedStarlinkInWindow, NonOnboardedInWindow, StarlinkIPs, EntraDeviceIds, MdeStatuses, Evidence
+| order by TriageVerdict asc, Timestamp desc

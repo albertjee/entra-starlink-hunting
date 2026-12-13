@@ -4,13 +4,14 @@
 // MITRE:    T1550.001 Use Alternate Authentication Material: Application Access Token
 //           T1539     Steal Web Session Cookie
 //           T1557     Adversary-in-the-Middle
-// Tables:   AADSignInEventsBeta, DeviceInfo
+// Tables:   AADSignInEventsBeta, DeviceInfo, AlertEvidence
 // Params:   lookback, hopWindow, starlinkAsn
 // Version:  1.0.0
 // License:  MIT (see LICENSE)
-// Note:     Device-posture-first. Each Starlink (AS14593) sign-in is enriched with
-//           the latest DeviceInfo record and classified by posture. Alert correlation
-//           (AlertInfo / AlertEvidence) is intentionally not joined here.
+// Note:     Device-posture-first. Each Starlink (AS14593) sign-in is enriched with the
+//           latest DeviceInfo record and classified by posture. AlertCount is the number
+//           of distinct alerts for the account in lookback. Any alert disqualifies
+//           LIKELY_BENIGN. Alert detail lives in starlink-alert-correlation.kql.
 // ============================================================================
 let lookback = 14d;
 let hopWindow = 2h;
@@ -21,6 +22,10 @@ let deviceInventory = DeviceInfo
 | where isnotempty(AadDeviceId)
 | summarize arg_max(Timestamp, DeviceName, OnboardingStatus, OSPlatform, OSVersion, ClientVersion, JoinType) by AadDeviceId
 | project-rename DeviceInventoryTime = Timestamp, MdeDeviceName = DeviceName, MdeOnboardingStatus = OnboardingStatus, MdeOSPlatform = OSPlatform, MdeOSVersion = OSVersion, MdeClientVersion = ClientVersion, MdeJoinType = JoinType;
+let alertCounts = AlertEvidence
+| where Timestamp > ago(lookback)
+| where isnotempty(AccountUpn)
+| summarize AlertCount = dcount(AlertId) by AccountUpn;
 AADSignInEventsBeta
 | where Timestamp > ago(lookback)
 | where isnotempty(AccountUpn)
@@ -31,8 +36,8 @@ AADSignInEventsBeta
 | serialize
 | extend PrevUpn = prev(AccountUpn), PrevTs = prev(Timestamp), PrevAsn = prev(ASN), PrevIp = prev(IPAddress), PrevDevice = prev(EntraDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser)
 | extend NextUpn = next(AccountUpn), NextTs = next(Timestamp), NextAsn = next(ASN)
-| extend PrevWithin = coalesce(PrevUpn == AccountUpn and datetime_diff("second", Timestamp, PrevTs) between (0 .. hopSeconds), false)
-| extend NextWithin = coalesce(NextUpn == AccountUpn and datetime_diff("second", NextTs, Timestamp) between (0 .. hopSeconds), false)
+| extend PrevWithin = coalesce(PrevUpn == AccountUpn and (datetime_diff("second", Timestamp, PrevTs) between (0 .. hopSeconds)), false)
+| extend NextWithin = coalesce(NextUpn == AccountUpn and (datetime_diff("second", NextTs, Timestamp) between (0 .. hopSeconds)), false)
 | extend PivotNearby = coalesce((PrevWithin and PrevAsn != ASN) or (NextWithin and NextAsn != ASN), false)
 | extend DeviceChanged = coalesce(PrevWithin and PrevDevice != EntraDeviceId, false)
 | extend OsBrowserDiverged = coalesce(PrevWithin and (PrevOs != OSPlatform or PrevBrowser != Browser), false)
@@ -43,12 +48,16 @@ AADSignInEventsBeta
     isempty(DeviceTrustType), "Unmanaged",
     "Trusted")
 | where ASN == starlinkAsn
+| join kind=leftouter (alertCounts) on AccountUpn
+| extend AlertCount = coalesce(AlertCount, 0)
 | extend Unmanaged = PostureState in ("NoDeviceIdentity", "NotMdeOnboarded", "Unmanaged")
 | extend TriageVerdict = case(
     (PivotNearby and Unmanaged) or ((DeviceChanged or OsBrowserDiverged) and Unmanaged), "HIGH_SUSPICION",
-    PostureState == "Trusted" and not(PivotNearby) and not(DeviceChanged) and not(OsBrowserDiverged), "LIKELY_BENIGN",
-    PostureState == "Trusted" and PivotNearby and not(DeviceChanged) and not(OsBrowserDiverged), "LOW_SUSPICION",
+    isempty(EntraDeviceId) or isempty(OSPlatform) or isempty(ASN), "INVESTIGATE",
+    PostureState == "Trusted" and not(PivotNearby) and not(DeviceChanged) and not(OsBrowserDiverged) and AlertCount == 0, "LIKELY_BENIGN",
+    PostureState == "Trusted" and PivotNearby and not(DeviceChanged) and not(OsBrowserDiverged) and AlertCount == 0, "LOW_SUSPICION",
     "INVESTIGATE")
-| extend Evidence = strcat("ASN ", tostring(PrevAsn), " -> ", tostring(ASN), " | Posture=", PostureState, " | MDE=", coalesce(MdeOnboardingStatus, "NotInInventory"), " | Pivot=", tostring(PivotNearby), " | DeviceChanged=", tostring(DeviceChanged), " | OsBrowserDiverged=", tostring(OsBrowserDiverged))
-| project TriageVerdict, Timestamp, AccountUpn, IPAddress, ASN, EntraDeviceId, MdeDeviceName, MdeOnboardingStatus, MdeOSPlatform, MdeOSVersion, MdeJoinType, DeviceTrustType, IsCompliant, OSPlatform, Browser, Application, SessionId, PostureState, PivotNearby, DeviceChanged, OsBrowserDiverged, Evidence
+| extend Escalate = TriageVerdict == "HIGH_SUSPICION" and AlertCount > 0
+| extend Evidence = strcat("ASN ", tostring(PrevAsn), " -> ", tostring(ASN), " | Posture=", PostureState, " | MDE=", coalesce(MdeOnboardingStatus, "NotInInventory"), " | Pivot=", tostring(PivotNearby), " | DeviceChanged=", tostring(DeviceChanged), " | OsBrowserDiverged=", tostring(OsBrowserDiverged), " | Alerts=", tostring(AlertCount))
+| project TriageVerdict, Escalate, Timestamp, AccountUpn, IPAddress, ASN, EntraDeviceId, MdeDeviceName, MdeOnboardingStatus, MdeOSPlatform, MdeOSVersion, MdeJoinType, DeviceTrustType, IsCompliant, OSPlatform, Browser, Application, SessionId, PostureState, PivotNearby, DeviceChanged, OsBrowserDiverged, AlertCount, Evidence
 | order by TriageVerdict asc, Timestamp desc

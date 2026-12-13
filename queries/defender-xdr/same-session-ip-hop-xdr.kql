@@ -4,13 +4,13 @@
 // MITRE:    T1550.001 Use Alternate Authentication Material: Application Access Token
 //           T1539     Steal Web Session Cookie
 //           T1557     Adversary-in-the-Middle
-// Tables:   AADSignInEventsBeta, DeviceInfo
+// Tables:   AADSignInEventsBeta, DeviceInfo, AlertEvidence
 // Params:   lookback, velocityThresholdKmH, starlinkAsn
 // Version:  1.0.0
 // License:  MIT (see LICENSE)
-// Note:     Pairs consecutive sign-ins sharing a SessionId. Latitude and Longitude
-//           are read with column_ifexists; if your tenant lacks them, velocity
-//           reports None and the verdict still computes.
+// Note:     Pairs consecutive sign-ins sharing a SessionId. UserAgent, Latitude, and
+//           Longitude are read with column_ifexists and guarded with isnotnull, so a
+//           missing or non-numeric field degrades to velocity None rather than failing.
 // ============================================================================
 let lookback = 14d;
 let velocityThresholdKmH = 900.0;
@@ -20,6 +20,10 @@ let deviceInventory = DeviceInfo
 | where isnotempty(AadDeviceId)
 | summarize arg_max(Timestamp, DeviceName, OnboardingStatus, OSPlatform, OSVersion, ClientVersion, JoinType) by AadDeviceId
 | project-rename DeviceInventoryTime = Timestamp, MdeDeviceName = DeviceName, MdeOnboardingStatus = OnboardingStatus, MdeOSPlatform = OSPlatform, MdeOSVersion = OSVersion, MdeClientVersion = ClientVersion, MdeJoinType = JoinType;
+let alertCounts = AlertEvidence
+| where Timestamp > ago(lookback)
+| where isnotempty(AccountUpn)
+| summarize AlertCount = dcount(AlertId) by AccountUpn;
 AADSignInEventsBeta
 | where Timestamp > ago(lookback)
 | where isnotempty(SessionId)
@@ -40,8 +44,8 @@ AADSignInEventsBeta
 | extend dLat = radians(Lat - PrevLat)
 | extend dLon = radians(Lon - PrevLon)
 | extend hav = min_of(1.0, pow(sin(dLat / 2), 2) + cos(radians(PrevLat)) * cos(radians(Lat)) * pow(sin(dLon / 2), 2))
-| extend DistanceKm = 2 * 6371.0 * atan2(sqrt(hav), sqrt(1 - hav))
-| extend SpeedKmH = iff(HopSeconds > 0, DistanceKm / (HopSeconds / 3600.0), real(null))
+| extend DistanceKm = iff(isnotnull(Lat) and isnotnull(Lon) and isnotnull(PrevLat) and isnotnull(PrevLon), 2 * 6371.0 * atan2(sqrt(hav), sqrt(1 - hav)), real(null))
+| extend SpeedKmH = iff(isnotnull(DistanceKm) and HopSeconds > 0, DistanceKm / (HopSeconds / 3600.0), real(null))
 | extend VelocityFlag = case(SpeedKmH > 1800, "Strong", SpeedKmH > velocityThresholdKmH, "Elevated", "None")
 | extend IsPivot = ASN != PrevAsn
 | extend IsPureStarlink = ASN == starlinkAsn and PrevAsn == starlinkAsn
@@ -50,13 +54,17 @@ AADSignInEventsBeta
 | extend BrowserChanged = coalesce(Browser != PrevBrowser, true)
 | extend UAChanged = coalesce(UA != PrevUa, true)
 | extend Unmanaged = isempty(DeviceTrustType) or coalesce(MdeOnboardingStatus, "") != "Onboarded"
-| extend Trusted = CompliantNorm == "true" and isnotempty(DeviceTrustType) and coalesce(MdeOnboardingStatus, "") == "Onboarded"
-| extend TrustedPrev = PrevCompliant == "true" and isnotempty(PrevTrustType) and coalesce(PrevOnboard, "") == "Onboarded"
+| extend Trusted = coalesce(CompliantNorm == "true" and isnotempty(DeviceTrustType) and coalesce(MdeOnboardingStatus, "") == "Onboarded", false)
+| extend TrustedPrev = coalesce(PrevCompliant == "true" and isnotempty(PrevTrustType) and coalesce(PrevOnboard, "") == "Onboarded", false)
+| join kind=leftouter (alertCounts) on AccountUpn
+| extend AlertCount = coalesce(AlertCount, 0)
 | extend TriageVerdict = case(
     (IsPivot and (isempty(EntraDeviceId) or Unmanaged)) or ((DeviceChanged or OSChanged or UAChanged) and Unmanaged), "HIGH_SUSPICION",
-    IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev, "LIKELY_BENIGN",
-    IsPivot and not(DeviceChanged) and not(OSChanged), "LOW_SUSPICION",
+    isempty(EntraDeviceId) or isempty(OSPlatform) or isempty(PrevDevice) or isempty(ASN) or isempty(PrevAsn), "INVESTIGATE",
+    IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev and AlertCount == 0, "LIKELY_BENIGN",
+    IsPivot and not(DeviceChanged) and not(OSChanged) and AlertCount == 0, "LOW_SUSPICION",
     "INVESTIGATE")
-| extend Evidence = strcat("SessionId ", SessionId, " | ASN ", tostring(PrevAsn), " -> ", tostring(ASN), " | IP ", PrevIp, " -> ", IPAddress, " | DeviceChanged=", tostring(DeviceChanged), " | OSChanged=", tostring(OSChanged), " | BrowserChanged=", tostring(BrowserChanged), " | UAChanged=", tostring(UAChanged), " | Speed=", tostring(round(SpeedKmH, 0)), " km/h")
-| project TriageVerdict, AccountUpn, SessionId, PrevTs, Timestamp, HopSeconds, PrevAsn, ASN, PrevIp, IPAddress, EntraDeviceId, MdeDeviceName, MdeOnboardingStatus, DeviceTrustType, IsCompliant, OSPlatform, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, Evidence
+| extend Escalate = TriageVerdict == "HIGH_SUSPICION" and AlertCount > 0
+| extend Evidence = strcat("SessionId ", SessionId, " | ASN ", tostring(PrevAsn), " -> ", tostring(ASN), " | IP ", PrevIp, " -> ", IPAddress, " | DeviceChanged=", tostring(DeviceChanged), " | OSChanged=", tostring(OSChanged), " | BrowserChanged=", tostring(BrowserChanged), " | UAChanged=", tostring(UAChanged), " | Speed=", tostring(round(SpeedKmH, 0)), " km/h | Alerts=", tostring(AlertCount))
+| project TriageVerdict, Escalate, AccountUpn, SessionId, PrevTs, Timestamp, HopSeconds, PrevAsn, ASN, PrevIp, IPAddress, EntraDeviceId, MdeDeviceName, MdeOnboardingStatus, DeviceTrustType, IsCompliant, OSPlatform, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, AlertCount, Evidence
 | order by TriageVerdict asc, Timestamp desc
