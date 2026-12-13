@@ -71,7 +71,8 @@ let FixtureAudit = datatable(Id:string, Result:string, ActorName:string, ActorId
     "actor-and-target", "success", "risk-correlated", "subject-risk-correlated", "risk-correlated", "subject-risk-correlated",
     "failed-change", "failure", "admin", "admin-id", "risk-correlated", "subject-risk-correlated",
     "different-user", "success", "admin", "admin-id", "risk-correlated", "unrelated-id",
-    "blocked-sign-in", "success", "admin", "admin-id", "blocked-attempt", "subject-blocked-attempt"
+    "blocked-sign-in", "success", "admin", "admin-id", "blocked-attempt", "subject-blocked-attempt",
+    "tied-sign-ins", "success", "admin", "admin-id", "tied-sign-ins", "subject-tied-sign-ins"
 ]
 | extend TimeGenerated = ago(8m), ActivityDateTime = ago(9m), OperationName = "Admin registered security info",
          CorrelationId = strcat("audit-", Id),
@@ -146,19 +147,30 @@ try {
     $audit = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "queries/remediation/$auditFile")
     $audit = $audit -creplace '\bSigninLogs\b', 'FixtureInteractive' -creplace
         '\bAADNonInteractiveUserSignInLogs\b', 'FixtureNonInteractive' -creplace
-        '\bAuditLogs\b', 'FixtureAudit'
+        '\bAuditLogs\b', 'FixtureAudit' -creplace '\bFixtureInteractive\b', 'FixtureAuditInteractive'
+    $auditSignIns = @'
+let FixtureAuditInteractive = union
+    (FixtureInteractive | extend Id = CorrelationId),
+    (FixtureInteractive
+    | where CorrelationId == "risk-old"
+    | mv-expand Id = dynamic(["b", "a"]) to typeof(string)
+    | extend UserPrincipalName = "tied-sign-ins", UserId = "subject-tied-sign-ins", CorrelationId = "tied-request",
+             IPAddress = iff(Id == "a", "198.51.100.200", "192.0.2.200"),
+             AutonomousSystemNumber = iff(Id == "a", "7922", "14593"));
+'@
     $auditProjection = @'
 | mv-expand AuditEvidence
-| project UserPrincipalName, OperationCount, AuditId = tostring(AuditEvidence.Id), Result = tostring(AuditEvidence.Result),
+| project UserPrincipalName, OperationCount, HopFrom, HopTo, AuditId = tostring(AuditEvidence.Id), Result = tostring(AuditEvidence.Result),
           IsActor = set_has_element(AuditEvidence.Relationships, "Actor"),
           IsTarget = set_has_element(AuditEvidence.Relationships, "Target")
 '@
-    $query = $fixture, $audit, $auditProjection -join "`n"
+    $query = $fixture, $auditSignIns, $audit, $auditProjection -join "`n"
     $result = Invoke-AzOperationalInsightsQuery -WorkspaceId $WorkspaceId -Query $query -DefaultProfile $AzContext
     if ($result.Error) {
         throw "Log Analytics returned an incomplete result. $($result.Error)"
     }
-    $rows = @($result.Results)
+    $rows = @($result.Results | Where-Object AuditId -NE 'tied-sign-ins')
+    $tied = @($result.Results | Where-Object AuditId -EQ 'tied-sign-ins')
     $targetOnly = @($rows | Where-Object AuditId -EQ 'admin-target')
     $bothRoles = @($rows | Where-Object AuditId -EQ 'actor-and-target')
     $passed = $rows.Count -eq 2 -and $targetOnly.Count -eq 1 -and $bothRoles.Count -eq 1 -and
@@ -173,6 +185,14 @@ try {
         Case = 'Successful actor and target evidence'
         Status = ('FAIL', 'PASS')[[int]$passed]
         Detail = "Expected two successful audit events for the affected user. Returned $($rows.Count) row(s)."
+    }
+    $tiePassed = $tied.Count -eq 1 -and $tied[0].HopFrom -eq '7922' -and $tied[0].HopTo -eq '14593'
+    if (-not $tiePassed) { $failures++ }
+    [pscustomobject]@{
+        Query = $auditFile
+        Case = 'Equal activity and ingestion timestamps use sign-in ID order'
+        Status = ('FAIL', 'PASS')[[int]$tiePassed]
+        Detail = "Expected 7922 -> 14593, returned $($tied.HopFrom) -> $($tied.HopTo)."
     }
 }
 catch {

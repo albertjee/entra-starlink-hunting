@@ -42,29 +42,29 @@ let starlinkSignIns = EntraIdSignInEvents
     IsCompliant == 0 or IsManaged == 0 or (isnotempty(MdeOnboardingStatus) and MdeOnboardingStatus != "Onboarded"), "Untrusted",
     IsCompliant == 1 and IsManaged == 1 and isnotempty(DeviceTrustType) and MdeOnboardingStatus == "Onboarded", "Trusted",
     "Unknown")
-| project SignInTime = Timestamp, AccountUpn, IPAddress, EntraIdDeviceId, MdeDeviceId,
+| project SignInTime = Timestamp, ReportId, AccountUpn, IPAddress, EntraIdDeviceId, MdeDeviceId,
           MdeOnboardingStatus = coalesce(MdeOnboardingStatus, "NotInInventory"), Posture;
-let alerts = AlertEvidence
+let alerts = AlertInfo
+| where Timestamp > ago(lookback)
+| project AlertId, IncidentId = tostring(column_ifexists("IncidentId", "")), Title, Category, Severity, ServiceSource, Timestamp
+| summarize arg_max(Timestamp, *) by AlertId;
+let accountEvidence = AlertEvidence
 | where Timestamp > ago(lookback)
 | where isnotempty(AccountUpn)
-| project AlertId, AccountUpn = tolower(AccountUpn), EvidenceTime = Timestamp, DeviceId, EvidenceRole
-| join kind=inner (
-    AlertInfo
-    | where Timestamp > ago(lookback)
-    | project AlertId, IncidentId = tostring(column_ifexists("IncidentId", "")), Title, Category, Severity, ServiceSource, Timestamp
-) on AlertId
-| summarize FirstEvidence = min(EvidenceTime), Timestamp = min(Timestamp),
-    ImpactedMdeDevices = make_set_if(DeviceId, EvidenceRole =~ "Impacted" and isnotempty(DeviceId))
-    by AlertId, AccountUpn, IncidentId, Title, Category, Severity, ServiceSource;
-let correlated = alerts
+| project AlertId, AccountUpn = tolower(AccountUpn), EvidenceTime = Timestamp, DeviceId, EvidenceRole;
+let correlated = accountEvidence
 | join kind=inner (starlinkSignIns) on AccountUpn
-| where SignInTime between ((FirstEvidence - correlationWindow) .. (FirstEvidence + correlationWindow))
-| summarize StarlinkSignInsInWindow = count(), UntrustedStarlinkInWindow = countif(Posture == "Untrusted"),
+| where SignInTime between ((EvidenceTime - correlationWindow) .. (EvidenceTime + correlationWindow))
+| extend ImpactedMatch = Posture == "Untrusted" and isnotempty(MdeDeviceId) and MdeDeviceId == DeviceId and EvidenceRole =~ "Impacted"
+| summarize FirstMatchedEvidence = min(EvidenceTime), HasImpactedMatch = max(iff(ImpactedMatch, 1, 0))
+    by AlertId, AccountUpn, ReportId, SignInTime, IPAddress, EntraIdDeviceId, MdeDeviceId, MdeOnboardingStatus, Posture
+| summarize FirstEvidence = min(FirstMatchedEvidence), StarlinkSignInsInWindow = count(), UntrustedStarlinkInWindow = countif(Posture == "Untrusted"),
     UnknownPostureInWindow = countif(Posture == "Unknown"),
-    UntrustedImpactedSignIns = countif(Posture == "Untrusted" and isnotempty(MdeDeviceId) and set_has_element(ImpactedMdeDevices, MdeDeviceId)),
+    UntrustedImpactedSignIns = countif(HasImpactedMatch == 1),
     NonOnboardedInWindow = countif(MdeOnboardingStatus !in ("Onboarded", "NotInInventory")),
     StarlinkIPs = make_set(IPAddress, 10), EntraIdDeviceIds = make_set(EntraIdDeviceId, 10), MdeStatuses = make_set(MdeOnboardingStatus, 5)
-    by AccountUpn, AlertId, IncidentId, Title, Category, Severity, ServiceSource, FirstEvidence, Timestamp;
+    by AccountUpn, AlertId
+| join kind=inner (alerts) on AlertId;
 correlated
 | extend IsTravelAlert = Title has_any ("impossible travel", "unlikely travel", "atypical travel")
 | extend IsReplayAlert = Title has_any ("anomalous token", "token replay", "adversary-in-the-middle", "aitm", "session cookie")

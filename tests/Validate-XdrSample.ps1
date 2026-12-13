@@ -22,12 +22,18 @@ let SampleSignIns = datatable(AccountUpn:string, SessionId:string, ReportId:stri
 [
     "trusted-v4", "v4", "v4-before", 21, "192.0.2.1", int(null), "trusted", 1, 0,
     "trusted-v4", "v4", "v4-after", 20, "192.0.2.2", int(null), "trusted", 1, 0,
+    "Case-Alert", "case-alert", "case-alert-before", 21, "192.0.2.3", int(null), "trusted", 1, 0,
+    "case-alert", "case-alert", "case-alert-after", 20, "192.0.2.4", int(null), "trusted", 1, 0,
     "trusted-v6", "v6", "v6-before", 21, "2001:db8:1459::1", int(null), "trusted", 1, 0,
     "trusted-v6", "v6", "v6-after", 20, "2001:db8:1459::2", int(null), "trusted", 1, 0,
     "pivot", "pivot", "pivot-before", 21, "192.0.2.11", int(null), "trusted", 1, 0,
     "pivot", "pivot", "pivot-after", 20, "198.51.100.11", int(null), "trusted", 1, 0,
     "escalated", "escalated", "escalated-before", 21, "198.51.100.13", int(null), "trusted", 1, 0,
     "escalated", "escalated", "escalated-after", 20, "192.0.2.13", int(null), "untrusted", 0, 0,
+    "missing-pivot", "missing-pivot", "missing-pivot-before", 21, "198.51.100.14", int(null), "missing", 1, 0,
+    "missing-pivot", "missing-pivot", "missing-pivot-after", 20, "192.0.2.14", int(null), "missing", 1, 0,
+    "offboarded-pivot", "offboarded-pivot", "offboarded-before", 21, "198.51.100.15", int(null), "offboarded", 1, 0,
+    "offboarded-pivot", "offboarded-pivot", "offboarded-after", 20, "192.0.2.15", int(null), "offboarded", 1, 0,
     "native-starlink", "native", "native-before", 21, "198.51.100.21", 14593, "trusted", 1, 0,
     "native-starlink", "native", "native-after", 20, "198.51.100.22", 14593, "trusted", 1, 0,
     "native-other", "other", "native-other", 20, "192.0.2.50", 64496, "trusted", 1, 0,
@@ -38,7 +44,7 @@ let SampleSignIns = datatable(AccountUpn:string, SessionId:string, ReportId:stri
     "separate-a", "shared-session", "shared-a", 21, "192.0.2.31", int(null), "trusted", 1, 0,
     "separate-b", "shared-session", "shared-b", 20, "192.0.2.32", int(null), "trusted", 1, 0,
     "impacted", "impacted", "impacted-signin", 20, "192.0.2.60", int(null), "untrusted", 0, 0,
-    "temporal", "temporal", "temporal-signin", 20, "192.0.2.61", int(null), "untrusted", 0, 0,
+    "temporal", "temporal", "temporal-signin", 150, "192.0.2.61", int(null), "untrusted", 0, 0,
     "unknown-device", "missing", "unknown-device-signin", 20, "192.0.2.62", int(null), "missing", 1, 0,
     "travel", "travel", "travel-signin", 20, "192.0.2.63", int(null), "trusted", 1, 0,
     "replay", "replay", "replay-signin", 20, "192.0.2.64", int(null), "trusted", 1, 0,
@@ -52,18 +58,26 @@ let FixtureSignIns = SampleSignIns | project-away NativeAsn;
 let FixtureDevices = datatable(AadDeviceId:string, DeviceId:string)
 [
     "trusted", "mde-trusted",
-    "untrusted", "mde-untrusted"
+    "untrusted", "mde-untrusted",
+    "offboarded", "mde-offboarded"
 ]
 | extend Timestamp = ago(1h), DeviceName = strcat(DeviceId, ".example"),
-         OnboardingStatus = "Onboarded", OSPlatform = "Windows11", OSVersion = "1.0",
+         OnboardingStatus = iff(AadDeviceId == "offboarded", "Can be onboarded", "Onboarded"), OSPlatform = "Windows11", OSVersion = "1.0",
          ClientVersion = "1.0", JoinType = "Azure AD joined";
 let FixtureAlertEvidence = datatable(AlertId:string, AccountUpn:string, DeviceId:string, EvidenceRole:string, AgeMinutes:int)
 [
     "alert-impacted", "IMPacted", "mde-untrusted", "Impacted", 19,
+    "alert-case-account", "CASE-ALERT", "", "Impacted", 19,
+    "alert-case-account", "CaSe-ALERT", "", "Impacted", 19,
     "alert-account-only", "escalated", "", "Impacted", 19,
-    "alert-temporal", "temporal", "", "Impacted", 19,
-    "alert-temporal", "temporal", "mde-untrusted", "Related", 19,
-    "alert-temporal", "", "mde-untrusted", "Impacted", 19,
+    "alert-temporal", "temporal", "", "Impacted", 149,
+    "alert-temporal", "temporal", "mde-untrusted", "Related", 149,
+    "alert-temporal", "", "mde-untrusted", "Impacted", 149,
+    "alert-later-match", "temporal", "", "Related", 271,
+    "alert-later-match", "temporal", "mde-untrusted", "Impacted", 269,
+    "alert-later-match", "temporal", "mde-untrusted", "Impacted", 269,
+    "alert-stale-device", "temporal", "", "Related", 31,
+    "alert-stale-device", "temporal", "mde-untrusted", "Impacted", 29,
     "alert-unknown", "unknown-device", "", "Impacted", 19,
     "alert-travel", "travel", "mde-trusted", "Impacted", 19,
     "alert-replay", "replay", "mde-trusted", "Impacted", 19,
@@ -76,6 +90,8 @@ let FixtureAlertInfo = datatable(AlertId:string, Title:string, Severity:string)
 [
     "alert-impacted", "Example alert", "Medium",
     "alert-temporal", "Example alert", "Medium",
+    "alert-later-match", "Example alert", "Medium",
+    "alert-stale-device", "Example alert", "Medium",
     "alert-unknown", "Example alert", "Medium",
     "alert-travel", "Atypical travel", "Medium",
     "alert-replay", "AiTM example alert", "Medium",
@@ -95,20 +111,24 @@ $checks = @(
         File = 'starlink-device-posture-hunt.kql'
         Key = 'ReportId'
         SignInTable = 'FixtureSignInsWithAsn'
-        Projection = '| project ReportId, TriageVerdict, Escalate'
+        Projection = '| project ReportId, TriageVerdict, Escalate, AlertCount'
         Expected = [ordered]@{
             'v4-before' = @($benign, $false)
             'v4-after' = @($benign, $false)
+            'case-alert-before' = @($investigate, $false, 1)
+            'case-alert-after' = @($investigate, $false, 1)
             'v6-before' = @($benign, $false)
             'v6-after' = @($benign, $false)
             'pivot-before' = @($low, $false)
             'escalated-after' = @($high, $true)
+            'missing-pivot-after' = @($investigate, $false)
+            'offboarded-after' = @($high, $false)
             'native-before' = @($benign, $false)
             'native-after' = @($benign, $false)
             'unknown-before' = @($investigate, $false)
             'shared-a' = @($benign, $false)
             'shared-b' = @($benign, $false)
-            'impacted-signin' = @($investigate, $false)
+            'impacted-signin' = @($investigate, $false, 1)
             'temporal-signin' = @($investigate, $false)
             'unknown-device-signin' = @($investigate, $false)
             'travel-signin' = @($investigate, $false)
@@ -120,12 +140,15 @@ $checks = @(
         File = 'same-session-ip-hop-xdr.kql'
         Key = 'ReportId'
         SignInTable = 'FixtureSignInsWithAsn'
-        Projection = '| project ReportId, TriageVerdict, Escalate'
+        Projection = '| project ReportId, TriageVerdict, Escalate, AlertCount'
         Expected = [ordered]@{
             'v4-after' = @($benign, $false)
+            'case-alert-after' = @($investigate, $false, 1)
             'v6-after' = @($benign, $false)
             'pivot-after' = @($low, $false)
             'escalated-after' = @($high, $true)
+            'missing-pivot-after' = @($investigate, $false)
+            'offboarded-after' = @($high, $false)
             'native-after' = @($benign, $false)
             'unknown-after' = @($investigate, $false)
         }
@@ -134,10 +157,12 @@ $checks = @(
         File = 'starlink-alert-correlation.kql'
         Key = 'AlertId'
         SignInTable = 'FixtureSignIns'
-        Projection = '| project AlertId, TriageVerdict, Escalate, IncidentId, UnknownPostureInWindow, UntrustedImpactedSignIns'
+        Projection = '| project AlertId, TriageVerdict, Escalate, IncidentId, UnknownPostureInWindow, UntrustedImpactedSignIns, StarlinkSignInsInWindow'
         Expected = [ordered]@{
             'alert-impacted' = @($high, $true, 0, 1)
             'alert-temporal' = @($high, $false, 0, 0)
+            'alert-later-match' = @($high, $true, 0, 1)
+            'alert-stale-device' = @($high, $false, 0, 0)
             'alert-unknown' = @($investigate, $false, 1, 0)
             'alert-travel' = @($benign, $false, 0, 0)
             'alert-replay' = @($investigate, $false, 0, 0)
@@ -180,8 +205,11 @@ foreach ($check in $checks) {
             if ($check.Key -eq 'AlertId') {
                 $passed = $passed -and [string]::IsNullOrEmpty($row.IncidentId) -and
                     ([string]$row.UnknownPostureInWindow) -eq ([string]$expected[2]) -and
-                    ([string]$row.UntrustedImpactedSignIns) -eq ([string]$expected[3])
-                $detail += ", Unknown posture=$($row.UnknownPostureInWindow), Impacted matches=$($row.UntrustedImpactedSignIns), IncidentId=$($row.IncidentId)"
+                    ([string]$row.UntrustedImpactedSignIns) -eq ([string]$expected[3]) -and $row.StarlinkSignInsInWindow -eq 1
+                $detail += ", Sign-ins=$($row.StarlinkSignInsInWindow), Unknown posture=$($row.UnknownPostureInWindow), Impacted matches=$($row.UntrustedImpactedSignIns), IncidentId=$($row.IncidentId)"
+            } elseif ($expected.Count -gt 2) {
+                $passed = $passed -and ([string]$row.AlertCount) -eq ([string]$expected[2])
+                $detail += ", Alerts=$($row.AlertCount)"
             }
         }
         if (-not $passed) { $failures++ }

@@ -36,7 +36,7 @@ flowchart TD
 
 ## Field meanings
 
-- **`Escalate`.** For `HIGH_SUSPICION`, the sign-in hunts require a counted alert or risk event. The alert-correlation hunt requires matching impacted-device evidence.
+- **`Escalate`.** For `HIGH_SUSPICION`, the sign-in hunts require a counted alert or risk event. The alert-correlation hunt requires impacted-device evidence that matches the sign-in account and device within the configured time window.
 - **`AlertCount`.** Defender XDR counts distinct account alerts in the lookback window. Sentinel counts Entra risk events correlated to either sign-in. A counted event disqualifies `LIKELY_BENIGN` in these hunts.
 - **`HighRiskReplayIndicator` (Sentinel).** Flags `anomalousToken` or `tokenIssuerAnomaly`. Either event disqualifies `LIKELY_BENIGN`.
 - `PivotNearby` (XDR posture hunt) contributes to the verdict. `StarlinkRiskCorrelated` (Sentinel hop) summarizes travel and replay evidence.
@@ -48,7 +48,7 @@ For immediate escalation, confirm that one alert evidence row identifies both th
 | Finding | Verdict | Action |
 |---|---|---|
 | Untrusted Starlink sign-in matches an impacted device in the alert evidence for that account | `HIGH_SUSPICION` | Contain now. Revoke sessions and tokens. Hunt persistence. |
-| Untrusted Starlink sign-in shares the account and time window | `HIGH_SUSPICION` | Verify the relationship before containment unless there is replay evidence. |
+| Untrusted Starlink sign-in shares the account and time window, without matching impacted-device evidence | `HIGH_SUSPICION` | Verify promptly. Contain if the user denies the activity, verification leaves it unresolved, or replay evidence is present. |
 | Missing posture evidence and no confirmed untrusted sign-in | `INVESTIGATE` | Collect device and sign-in evidence before deciding. |
 | Replay-type alert (anomalous token, AiTM, session cookie) | `INVESTIGATE` | Revoke tokens as a precaution. Check sign-in timeline. Escalate to Tier 2. |
 | Non-travel High or Critical alert on a trusted device | `INVESTIGATE` | Review the alert evidence and assess its impact independently of device posture. |

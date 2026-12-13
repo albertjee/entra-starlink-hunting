@@ -7,10 +7,10 @@ Updated December 13, 2026.
 - **Local path:** `C:\Dev\entra-starlink-hunting`
 - **Remote:** https://github.com/albertjee/entra-starlink-hunting (PUBLIC, branch `main`)
 - **Git state:** `main` is at `21e259a`, three commits ahead of the local `origin/main` reference at `1d05bd4`. The sample test and handoff updates are uncommitted.
-- **Validator:** `pwsh -NoProfile -File ./tests/Validate-KqlPack.ps1` exits 0 with 40 static checks passed and zero failures.
+- **Local CI checks:** Run `pwsh -NoProfile -File ./tests/Validate-KqlPack.ps1` for the pack checks and `pwsh -NoProfile -File ./tests/Test-EntraSetupSafety.ps1` for mocked setup write checks.
 - **Live Sentinel validation (2026-12-13, after review fixes):** All 38 schema checks passed in one Log Analytics test workspace. Both Sentinel hunts and the persistence audit executed and returned zero matches.
-- **Synthetic Sentinel validation:** All 23 checks passed in the test workspace's query engine. That includes 11 cases per hunt and the persistence audit assertion for successful actor and target evidence.
-- **Defender XDR synthetic validation (2026-12-13):** All 28 checks passed in Log Analytics via `ValidateXdrSamples`. Live Defender schema, telemetry coverage, and custom detection eligibility remain pending.
+- **Synthetic Sentinel validation:** All 24 checks passed in the test workspace's query engine, including equal-timestamp audit ordering.
+- **Defender XDR synthetic validation:** All 37 checks passed in Log Analytics via `ValidateXdrSamples`, including mixed-case alert and session matching, alert timing, and device posture during pivots. Live Defender schema, telemetry coverage, and custom detection eligibility remain pending.
 
 ## Resume with Defender XDR
 
@@ -43,7 +43,7 @@ docs/                           conditional-access-blueprint.md, soc-triage-play
 Setup-EntraLogAnalytics.ps1     workspace setup, schema checks, live counts, synthetic validation
 tests/Validate-KqlPack.ps1      static checks
 tests/Validate-SentinelSample.ps1  11 synthetic cases per Sentinel hunt and one audit check
-tests/Validate-XdrSample.ps1     28 synthetic checks across the three Defender XDR hunts
+tests/Validate-XdrSample.ps1     37 synthetic checks across the three Defender XDR hunts
 .github/workflows/validate.yml  CI runs the validator on push and PR
 ```
 

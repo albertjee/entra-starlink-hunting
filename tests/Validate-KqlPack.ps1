@@ -66,7 +66,9 @@ foreach ($kql in $kqlFiles) {
 
 # 3. Sentinel vs. Defender XDR schema isolation
 # queries/preflight/*.kql are intentionally excluded: they inspect both schemas by design.
-$sentinelFiles = Get-ChildItem -Path (Join-Path $RepoRoot "queries/sentinel") -Filter "*.kql" -File -ErrorAction SilentlyContinue
+$sentinelFiles = foreach ($directory in 'queries/sentinel', 'queries/remediation') {
+    Get-ChildItem -LiteralPath (Join-Path $RepoRoot $directory) -Filter '*.kql' -File
+}
 $xdrOnlyTokens = @('\bEntraIdSignInEvents\b', '\bAccountUpn\b', '\bEntraIdDeviceId\b', '\bNetworkAutonomousSystemNumber\b')
 
 foreach ($sf in $sentinelFiles) {
@@ -99,7 +101,18 @@ if (Test-Path -LiteralPath $readmePath -PathType Leaf) {
     }
 }
 
-Write-Host "`nREMINDER: These checks are static (structure, placeholders, schema isolation, links)." -ForegroundColor Yellow
+# 5. Parse the public setup and validation scripts without executing them.
+$powerShellFiles = @(Get-Item -LiteralPath (Join-Path $RepoRoot 'Setup-EntraLogAnalytics.ps1')) +
+    @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'tests') -Filter '*.ps1' -File)
+foreach ($file in $powerShellFiles) {
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$parseErrors)
+    $relativePath = [System.IO.Path]::GetRelativePath($RepoRoot, $file.FullName)
+    $messages = $parseErrors | ForEach-Object { $_.Message }
+    Assert-Check ($parseErrors.Count -eq 0) "PowerShell parses: $relativePath" "Invalid PowerShell in ${relativePath}: $($messages -join '; ')"
+}
+
+Write-Host "`nREMINDER: These checks are static (structure, placeholders, schema isolation, links, PowerShell syntax)." -ForegroundColor Yellow
 Write-Host "They do not execute KQL or prove syntax. Run queries/preflight/*.kql with getschema in a tenant before deploying." -ForegroundColor Yellow
 Write-Host "`nValidation Summary: $passed passed, $($failures.Count) failed." -ForegroundColor Cyan
 if ($failures.Count -gt 0) {

@@ -35,34 +35,36 @@ let deviceInventory = DeviceInfo
 let alertCounts = AlertEvidence
 | where Timestamp > ago(lookback)
 | where isnotempty(AccountUpn)
-| summarize AlertCount = dcount(AlertId) by AccountUpn;
+| summarize AlertCount = dcount(AlertId) by AccountKey = tolower(AccountUpn);
 EntraIdSignInEvents
 | where Timestamp > ago(lookback) and ErrorCode == 0
 | where isnotempty(AccountUpn) and isnotempty(IPAddress)
+| extend AccountKey = tolower(AccountUpn)
 | extend ASN = toint(column_ifexists("NetworkAutonomousSystemNumber", int(null)))
 | extend NetworkClass = classifyNetwork(IPAddress, ASN)
 | join kind=leftouter (deviceInventory) on $left.EntraIdDeviceId == $right.AadDeviceId
 | project-away AadDeviceId
-| order by AccountUpn asc, Timestamp asc, ReportId asc
+| order by AccountKey asc, Timestamp asc, ReportId asc
 | serialize
-| extend PrevUpn = prev(AccountUpn), PrevTs = prev(Timestamp), PrevAsn = prev(ASN), PrevNetwork = prev(NetworkClass), PrevDevice = prev(EntraIdDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser)
-| extend NextUpn = next(AccountUpn), NextTs = next(Timestamp), NextNetwork = next(NetworkClass)
-| extend PrevWithin = coalesce(PrevUpn == AccountUpn and (datetime_diff("second", Timestamp, PrevTs) between (0 .. hopSeconds)), false)
-| extend NextWithin = coalesce(NextUpn == AccountUpn and (datetime_diff("second", NextTs, Timestamp) between (0 .. hopSeconds)), false)
+| extend PrevAccount = prev(AccountKey), PrevTs = prev(Timestamp), PrevAsn = prev(ASN), PrevNetwork = prev(NetworkClass), PrevDevice = prev(EntraIdDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser)
+| extend NextAccount = next(AccountKey), NextTs = next(Timestamp), NextNetwork = next(NetworkClass)
+| extend PrevWithin = coalesce(PrevAccount == AccountKey and (datetime_diff("second", Timestamp, PrevTs) between (0 .. hopSeconds)), false)
+| extend NextWithin = coalesce(NextAccount == AccountKey and (datetime_diff("second", NextTs, Timestamp) between (0 .. hopSeconds)), false)
 | extend PivotNearby = (PrevWithin and PrevNetwork == "Other") or (NextWithin and NextNetwork == "Other")
 | extend UnknownNetworkNearby = (PrevWithin and PrevNetwork == "Unknown") or (NextWithin and NextNetwork == "Unknown")
 | extend DeviceChanged = coalesce(PrevWithin and PrevDevice != EntraIdDeviceId, false)
 | extend OsBrowserDiverged = coalesce(PrevWithin and (PrevOs != OSPlatform or PrevBrowser != Browser), false)
 | extend PostureState = case(
+    IsManaged == 0, "Unmanaged",
+    isnotempty(MdeOnboardingStatus) and MdeOnboardingStatus != "Onboarded", "NotMdeOnboarded",
     isempty(EntraIdDeviceId), "NoDeviceIdentity",
-    coalesce(MdeOnboardingStatus, "") != "Onboarded", "NotMdeOnboarded",
-    coalesce(IsManaged, 0) != 1 or isempty(DeviceTrustType), "Unmanaged",
-    coalesce(IsCompliant, 0) != 1, "Noncompliant",
+    IsCompliant == 0, "Noncompliant",
+    isempty(MdeOnboardingStatus) or isnull(IsManaged) or isnull(IsCompliant) or isempty(DeviceTrustType), "Unknown",
     "Trusted")
 | where NetworkClass == "Starlink"
-| join kind=leftouter (alertCounts) on AccountUpn
+| join kind=leftouter (alertCounts) on AccountKey
 | extend AlertCount = coalesce(AlertCount, 0)
-| extend Unmanaged = PostureState in ("NoDeviceIdentity", "NotMdeOnboarded", "Unmanaged")
+| extend Unmanaged = PostureState in ("NotMdeOnboarded", "Unmanaged")
 | extend TriageVerdict = case(
     (PivotNearby and Unmanaged) or ((DeviceChanged or OsBrowserDiverged) and Unmanaged), "HIGH_SUSPICION",
     isempty(EntraIdDeviceId) or isempty(OSPlatform) or UnknownNetworkNearby, "INVESTIGATE",

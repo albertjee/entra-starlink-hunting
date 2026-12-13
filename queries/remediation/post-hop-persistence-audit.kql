@@ -40,8 +40,10 @@ let suspiciousHops = union isfuzzy=true
 | extend UserKey = coalesce(UserId, UserPrincipalName), SignInTime = coalesce(CreatedDateTime, TimeGenerated)
 | extend ASN = tostring(column_ifexists("AutonomousSystemNumber", ""))
 | extend IsManaged = tolower(tostring(DeviceDetail.isManaged))
-| project SignInTime, UserPrincipalName, UserId, UserKey, IPAddress, ASN, IsManaged
-| order by UserKey asc, SignInTime asc
+| extend SignInId = tostring(column_ifexists("Id", ""))
+| project SignInTime, SignInId, TimeGenerated, CorrelationId, UserPrincipalName, UserId, UserKey, IPAddress, ASN, IsManaged
+// Break activity-time ties by ingestion time and event identifiers, then projected hop fields.
+| order by UserKey asc, SignInTime asc, TimeGenerated asc, SignInId asc, CorrelationId asc, IPAddress asc, ASN asc, IsManaged asc, UserPrincipalName asc, UserId asc
 | serialize
 | extend PrevUserKey = prev(UserKey), PrevTime = prev(SignInTime), PrevIP = prev(IPAddress), PrevASN = prev(ASN)
 | where PrevUserKey == UserKey and IPAddress != PrevIP

@@ -15,3 +15,6 @@ jobs:
 
       - name: Run pack validator
         run: pwsh -NoProfile -File ./tests/Validate-KqlPack.ps1
+
+      - name: Check setup write safety
+        run: pwsh -NoProfile -File ./tests/Test-EntraSetupSafety.ps1

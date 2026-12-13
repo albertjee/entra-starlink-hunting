@@ -46,7 +46,7 @@ Use a small, named group and review membership quarterly.
 
 1. Run the `getschema` checks in `queries/preflight/`. Resolve each `MISSING` required field before relying on the affected detection.
 2. Run the hunts for 14 days. Keep new Conditional Access policies in report-only mode during the pilot.
-3. Verify the `TriageVerdict` distribution against known activity. Confirm the evidence behind `HIGH_SUSPICION` findings and review samples of `LIKELY_BENIGN` and `LOW_SUSPICION`.
+3. Verify the `TriageVerdict` distribution against known activity. Review samples across verdicts and confirm the evidence behind `HIGH_SUSPICION` findings. Use the [SOC triage playbook](soc-triage-playbook.md) to decide when to verify activity and when to contain it.
 4. Enable CA-05 through CA-08 one deployment ring at a time after reviewing report-only results.
 
 ## Constraints

@@ -33,10 +33,11 @@ let deviceInventory = DeviceInfo
 let alertCounts = AlertEvidence
 | where Timestamp > ago(lookback)
 | where isnotempty(AccountUpn)
-| summarize AlertCount = dcount(AlertId) by AccountUpn;
+| summarize AlertCount = dcount(AlertId) by AccountKey = tolower(AccountUpn);
 EntraIdSignInEvents
 | where Timestamp > ago(lookback) and ErrorCode == 0
 | where isnotempty(SessionId) and isnotempty(AccountUpn) and isnotempty(IPAddress)
+| extend AccountKey = tolower(AccountUpn)
 | extend ASN = toint(column_ifexists("NetworkAutonomousSystemNumber", int(null)))
 | extend NetworkClass = classifyNetwork(IPAddress, ASN)
 | extend UA = tostring(column_ifexists("UserAgent", ""))
@@ -44,10 +45,10 @@ EntraIdSignInEvents
 | extend Lon = todouble(column_ifexists("Longitude", ""))
 | join kind=leftouter (deviceInventory) on $left.EntraIdDeviceId == $right.AadDeviceId
 | project-away AadDeviceId
-| order by AccountUpn asc, SessionId asc, Timestamp asc, ReportId asc
+| order by AccountKey asc, SessionId asc, Timestamp asc, ReportId asc
 | serialize
-| extend PrevAccount = prev(AccountUpn), PrevSession = prev(SessionId), PrevNetwork = prev(NetworkClass), PrevTs = prev(Timestamp), PrevIp = prev(IPAddress), PrevAsn = prev(ASN), PrevDevice = prev(EntraIdDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser), PrevUa = prev(UA), PrevLat = prev(Lat), PrevLon = prev(Lon), PrevCompliant = prev(IsCompliant), PrevManaged = prev(IsManaged), PrevTrustType = prev(DeviceTrustType), PrevOnboard = prev(MdeOnboardingStatus)
-| where PrevAccount == AccountUpn and PrevSession == SessionId
+| extend PrevAccount = prev(AccountKey), PrevSession = prev(SessionId), PrevNetwork = prev(NetworkClass), PrevTs = prev(Timestamp), PrevIp = prev(IPAddress), PrevAsn = prev(ASN), PrevDevice = prev(EntraIdDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser), PrevUa = prev(UA), PrevLat = prev(Lat), PrevLon = prev(Lon), PrevCompliant = prev(IsCompliant), PrevManaged = prev(IsManaged), PrevTrustType = prev(DeviceTrustType), PrevOnboard = prev(MdeOnboardingStatus)
+| where PrevAccount == AccountKey and PrevSession == SessionId
 | where IPAddress != PrevIp
 | extend HopSeconds = datetime_diff("second", Timestamp, PrevTs)
 | where HopSeconds >= 0
@@ -64,13 +65,13 @@ EntraIdSignInEvents
 | extend OSChanged = coalesce(OSPlatform != PrevOs, true)
 | extend BrowserChanged = coalesce(Browser != PrevBrowser, true)
 | extend UAChanged = coalesce(UA != PrevUa, true)
-| extend Unmanaged = coalesce(IsManaged, 0) != 1 or isempty(DeviceTrustType) or coalesce(MdeOnboardingStatus, "") != "Onboarded"
+| extend Unmanaged = IsManaged == 0 or (isnotempty(MdeOnboardingStatus) and MdeOnboardingStatus != "Onboarded")
 | extend Trusted = coalesce(IsCompliant == 1 and IsManaged == 1 and isnotempty(DeviceTrustType) and coalesce(MdeOnboardingStatus, "") == "Onboarded", false)
 | extend TrustedPrev = coalesce(PrevCompliant == 1 and PrevManaged == 1 and isnotempty(PrevTrustType) and coalesce(PrevOnboard, "") == "Onboarded", false)
-| join kind=leftouter (alertCounts) on AccountUpn
+| join kind=leftouter (alertCounts) on AccountKey
 | extend AlertCount = coalesce(AlertCount, 0)
 | extend TriageVerdict = case(
-    (IsPivot and (isempty(EntraIdDeviceId) or Unmanaged)) or ((DeviceChanged or OSChanged or UAChanged) and Unmanaged), "HIGH_SUSPICION",
+    (IsPivot or DeviceChanged or OSChanged or UAChanged) and Unmanaged, "HIGH_SUSPICION",
     isempty(EntraIdDeviceId) or isempty(OSPlatform) or isempty(PrevDevice) or NetworkClass == "Unknown" or PrevNetwork == "Unknown", "INVESTIGATE",
     IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev and AlertCount == 0, "LIKELY_BENIGN",
     IsPivot and not(DeviceChanged) and not(OSChanged) and Trusted and TrustedPrev and AlertCount == 0, "LOW_SUSPICION",

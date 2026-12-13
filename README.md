@@ -12,6 +12,14 @@ A KQL hunting and schema-validation pack for Microsoft Sentinel and Microsoft De
 
 ## Quick Start
 
+Start with the platform your SOC uses for sign-in investigations. Detection engineers can validate and save the hunts there. IAM architects can use the [Conditional Access blueprint](docs/conditional-access-blueprint.md) to review policy exceptions while preserving device, authentication, and risk controls.
+
+| Validation | Evidence available |
+| --- | --- |
+| Sentinel | One Log Analytics workspace passed 38 schema checks and 24 synthetic checks, including audit ordering for tied sign-in timestamps. Two live hunts and the persistence audit ran and returned zero matches. |
+| Defender XDR synthetic | All 37 cases passed in Log Analytics, including mixed-case account matching, alert timing, and missing inventory during network pivots. |
+| Defender XDR live | Native schema, telemetry coverage, and custom detection eligibility await validation in a Defender tenant. Starlink classification requires native ASN data or maintained AS14593 prefixes. |
+
 1. **Run the static checks.** Open PowerShell 7 at the repository root.
 
    ```powershell
@@ -30,11 +38,11 @@ A KQL hunting and schema-validation pack for Microsoft Sentinel and Microsoft De
      -WorkspaceName $workspaceName
    ```
 
-   Check that all required schema fields report `OK`, all three live queries complete, and the synthetic suite reports 23 `PASS` rows. The live queries can complete with zero matches.
+   Check that all required schema fields report `OK`, all three live queries complete, and the expanded synthetic suite reports 24 `PASS` rows. The live queries can complete with zero matches.
 
 3. **Validate Defender XDR.** If you have Advanced Hunting access, run both XDR preflight blocks before running the three hunts. Check network coverage against known Starlink activity. Follow the [live preflight instructions](#live-getschema-preflight).
 
-   If Defender XDR is unavailable, use the same Log Analytics workspace to run the 28 synthetic XDR checks. Live Defender validation still requires a Defender tenant.
+   If Defender XDR is unavailable, use the same Log Analytics workspace to run the expanded synthetic XDR suite. Expect 37 `PASS` rows. Live Defender validation still requires a Defender tenant.
 
    ```powershell
    $context = Get-AzContext
@@ -52,7 +60,7 @@ Starlink can change a sign-in’s apparent location within minutes as traffic mo
 
 > **Compare device and session evidence before treating a gateway hop as replay.**
 
-Compare device and session evidence to reduce false positives while preserving visibility into possible replay. Keep posture, authentication strength, and risk policies in force when granting narrowly scoped location exceptions. Each primary hunt and alert-correlation query returns a `TriageVerdict` based on the evidence available to that platform.
+For example, two successful Sentinel sign-ins a few minutes apart can have different AS14593 gateway IPs while retaining the same managed, compliant device and client. With no disqualifying evidence, the hunt can return `LIKELY_BENIGN`. If a similar pair pivots to another ASN on an unmanaged device and an Entra risk event correlates to either sign-in, the hunt can return `HIGH_SUSPICION` with `Escalate = true`. Review the underlying events and follow the [SOC triage playbook](docs/soc-triage-playbook.md) for containment and evidence recording.
 
 | Verdict          | Meaning                                                                                                                                                                                         |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -90,8 +98,9 @@ flowchart LR
 Preflight (getschema) -> confirm columns and types in the tenant
   -> pair sign-ins per user or session -> posture + ASN + velocity (evidence)
   -> correlate alerts by account and time -> TriageVerdict
-  -> HIGH: contain, revoke, audit persistence
-  -> LOW / INVESTIGATE: verify, escalate
+  -> Escalate=true or replay evidence: contain promptly and audit persistence
+  -> Uncorroborated HIGH_SUSPICION: verify promptly; contain if denied or unresolved
+  -> LOW_SUSPICION / INVESTIGATE: verify and follow the SOC triage playbook
   -> LIKELY_BENIGN: spot-check, dismiss to tune baseline
 ```
 
@@ -151,8 +160,6 @@ Run these checks in each target workspace. For Log Analytics, [Setup-EntraLogAna
 
 **XDR ASN coverage.** The published [EntraIdSignInEvents schema](https://learn.microsoft.com/en-us/defender-xdr/advanced-hunting-entraidsigninevents-table) does not list a native ASN column. The hunts use a positive native ASN if available. Otherwise, supply current, complete AS14593 IPv4 and IPv6 route prefixes in the matching `starlinkIPv4Ranges` and `starlinkIPv6Ranges` parameters in each hunt and preflight block 2. An empty list leaves that address family unclassified in the absence of native ASN. A configured list identifies Starlink versus other networks for its family. Exact ASN values and pivots between two other ASNs still require native ASN data. Refresh the prefixes before use and verify the probe against known Starlink sign-ins. Use the Sentinel hunts where native ASN coverage is needed.
 
-One Log Analytics test workspace passed 38 Sentinel schema checks and 23 synthetic Sentinel checks. The two live Sentinel hunts and the persistence audit ran successfully and returned zero matches. The three Defender XDR hunts passed all 28 synthetic checks in Log Analytics. Live Defender XDR validation remains pending.
-
 Run the setup script with `-Mode ValidateSamples` to test both Sentinel hunts and the persistence audit with synthetic data in your workspace's query engine. It checks verdicts, escalation, risk on either sign-in, duplicate and missing correlation IDs, blocked sign-ins, and successful audit events matched by actor or target.
 
 From the repository root in a signed-in PowerShell 7 session, run all three Sentinel checks with [Invoke-SentinelValidation.ps1](tests/Invoke-SentinelValidation.ps1). It uses the active Azure tenant and subscription. Supply `-TenantId` and `-SubscriptionId` together to pin the target across reruns.
@@ -195,6 +202,7 @@ Tune against your own baseline before alerting.
 
 - **Sentinel:** `AutonomousSystemNumber` is compared as a string. Device fields come from `DeviceDetail`. Location comes from `LocationDetails.geoCoordinates`.
 - **Defender XDR:** `EntraIdSignInEvents` uses `EntraIdDeviceId` and integer values for `IsCompliant` and `IsManaged`. `IncidentId` in alert correlation is optional. Use `AlertId` to locate the alert when incident information is unavailable.
+- **Incomplete device evidence:** A missing MDE inventory match does not establish that a device is unmanaged. Check Entra management and compliance fields independently and investigate unknown posture.
 - **Authentication outcome:** Hunts and persistence hop selection use successful sign-ins. Use the original sign-in logs to investigate blocked or failed attempts. Sentinel checks risk event correlation IDs for both sign-ins, and missing IDs keep an otherwise low-risk result in `INVESTIGATE`.
 - **DeviceInfo:** deduplicated with `summarize arg_max(Timestamp, ...) by AadDeviceId` over `lookback`, then left-joined on `EntraIdDeviceId == AadDeviceId`.
 - **Latitude, Longitude, UserAgent:** read with `column_ifexists` and guarded with `todouble`, `tostring`, and `isnotnull`. Never assumed numeric.
@@ -213,8 +221,11 @@ The validator performs **static checks only**:
 - No placeholder tokens (`TODO`, `FIXME`, `<tenant>`, `example.com`) in `.kql` files.
 - Sentinel queries do not reference XDR-only columns, and XDR queries do not reference Sentinel-only columns. `queries/preflight/*.kql` is excluded on purpose because it inspects both schemas.
 - Every relative link in this README resolves.
+- The setup and public validation scripts parse as PowerShell.
 
 Treat a passing result as evidence of repository integrity. Use tenant preflight to verify schema compatibility and run each hunt against representative data to validate detection behavior before deployment.
+
+CI also runs [the setup safety checks](tests/Test-EntraSetupSafety.ps1) with mocked Azure calls. They verify that `Preview` and `Apply -WhatIf` issue zero writes, repeated setup reuses the configuration, and mismatched targets stop setup.
 
 ## MITRE ATT&CK coverage
 

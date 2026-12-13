@@ -6,13 +6,14 @@ Routes Microsoft Entra logs to Log Analytics for this pack's Sentinel queries.
 Preview prints the requested setup without contacting Azure. Apply creates or
 reuses a workspace in an existing resource group and adds a tenant diagnostic
 setting. Preflight runs the repository's schema query against the workspace.
+Use Apply with -WhatIf to inspect the Azure changes without making either write.
 Apply includes UserRiskEvents by default because both Sentinel hunts require it.
 ValidateQueries runs the Sentinel hunts and persistence audit, returning
 only their result counts or errors. Sign in with Connect-AzAccount first.
 ValidateSamples tests both Sentinel hunts and the persistence audit with synthetic data.
 ValidateXdrSamples tests the Defender XDR hunt logic with synthetic data in Log Analytics.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)] [guid] $TenantId,
     [Parameter(Mandatory)] [guid] $SubscriptionId,
@@ -115,8 +116,11 @@ switch ([int]$existing.StatusCode) {
         $setting = $existing.Content | ConvertFrom-Json
         $enabledCategories = @($setting.properties.logs | Where-Object enabled | ForEach-Object category)
         $missingCategories = @($categories | Where-Object { $_ -notin $enabledCategories })
-        if (-not $workspace -or $setting.properties.workspaceId -ne $workspace.ResourceId) {
-            throw "Diagnostic setting '$DiagnosticSettingName' already exists with a different destination or category configuration. Review it in Entra before proceeding."
+        if (-not $workspace) {
+            throw "Workspace '$WorkspaceName' was not found in '$ResourceGroupName'. Diagnostic setting '$DiagnosticSettingName' already exists. Verify the workspace and review the existing diagnostic setting in Entra."
+        }
+        if ($setting.properties.workspaceId -ne $workspace.ResourceId) {
+            throw "Diagnostic setting '$DiagnosticSettingName' already points to a different workspace. Review it in Entra before proceeding."
         }
         if ($missingCategories.Count) {
             throw "Enable the missing categories ($($missingCategories -join ', ')) on existing Entra diagnostic setting '$DiagnosticSettingName', then rerun Preflight after ingestion."
@@ -141,7 +145,16 @@ if (-not $workspace) {
         Sku = 'PerGB2018'
         DefaultProfile = $context
     }
-    $workspace = New-AzOperationalInsightsWorkspace @workspaceParameters
+    if ($PSCmdlet.ShouldProcess("$ResourceGroupName/$WorkspaceName in subscription $SubscriptionId", 'Create Log Analytics workspace')) {
+        $workspace = New-AzOperationalInsightsWorkspace @workspaceParameters
+    }
+    elseif (-not $WhatIfPreference) {
+        return
+    }
+}
+
+if (-not $PSCmdlet.ShouldProcess("tenant $TenantId, diagnostic setting '$DiagnosticSettingName', workspace '$WorkspaceName'", 'Enable Entra log export to Log Analytics')) {
+    return
 }
 
 $payload = @{
