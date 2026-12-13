@@ -1,0 +1,185 @@
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+Runs both repository Sentinel hunts and the persistence audit against synthetic Log Analytics tables.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [guid] $WorkspaceId,
+    [Parameter(Mandatory)] $AzContext
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = Split-Path -Parent $PSScriptRoot
+
+# The newer sign-in uses the non-interactive table's string JSON representation.
+# The addresses are reserved for documentation.
+$fixture = @'
+let FixtureSignIns = datatable(Interactive:bool, UserPrincipalName:string,
+    CorrelationId:string, SessionId:string, IPAddress:string, AutonomousSystemNumber:string,
+    DeviceId:string, Managed:bool, Latitude:real)
+[
+    true,  "risk-correlated",   "risk-old",     "session-risk", "192.0.2.1",    "14593", "device-a", true,  0.0,
+    false, "risk-correlated",   "risk-current", "session-risk", "198.51.100.1", "7922",  "device-b", false, 0.0,
+    true,  "risk-uncorrelated", "other-old",    "session-other","192.0.2.2",    "14593", "device-a", true,  0.0,
+    false, "risk-uncorrelated", "other-new",    "session-other","198.51.100.2", "7922",  "device-b", false, 0.0,
+    true,  "managed-fast-hop",  "fast-old",     "session-fast", "192.0.2.3",    "14593", "device-c", true,  0.0,
+    false, "managed-fast-hop",  "fast-new",     "session-fast", "198.51.100.3", "14593", "device-c", true,  40.0,
+    true,  "managed-asn-pivot", "pivot-old",    "session-pivot","192.0.2.4",    "14593", "device-d", true,  0.0,
+    false, "managed-asn-pivot", "pivot-new",    "session-pivot","198.51.100.4", "7922",  "device-d", true,  0.0,
+    true,  "missing-device",    "device-old",   "session-dev",  "192.0.2.5",    "14593", "device-e", true,  0.0,
+    false, "missing-device",    "device-new",   "session-dev",  "198.51.100.5", "14593", "",         true,  0.0,
+    true,  "same-ip",           "same-old",     "session-same", "192.0.2.6",    "14593", "device-f", true,  0.0,
+    false, "same-ip",           "same-new",     "session-same", "192.0.2.6",    "14593", "device-f", true,  0.0,
+    true,  "earlier-replay",    "replay-old",   "session-replay", "192.0.2.7",  "14593", "device-g", true,  0.0,
+    false, "earlier-replay",    "replay-new",   "session-replay", "198.51.100.7","14593", "device-g", true,  0.0,
+    true,  "travel-risk",       "travel-old",   "session-travel", "192.0.2.8",  "14593", "device-h", true,  0.0,
+    false, "travel-risk",       "travel-new",   "session-travel", "198.51.100.8","14593", "device-h", true,  0.0,
+    true,  "shared-correlation","shared-id",    "session-shared", "192.0.2.9",  "14593", "device-i", true,  0.0,
+    false, "shared-correlation","shared-id",    "session-shared", "198.51.100.9","7922", "device-j", false, 0.0,
+    true,  "blocked-attempt",   "blocked-old",  "session-blocked","192.0.2.10", "14593", "device-k", true,  0.0,
+    false, "blocked-attempt",   "blocked-new",  "session-blocked","198.51.100.10","7922","device-l", false, 0.0,
+    true,  "missing-correlation", "",         "session-missing","192.0.2.11", "14593", "device-m", true,  0.0,
+    false, "missing-correlation", "",         "session-missing","198.51.100.11","14593","device-m", true,  0.0
+]
+// Sign-in ingestion is later than the audit activity. Compare actual activity times.
+| extend CreatedDateTime = iff(Interactive, ago(11m), ago(10m)), TimeGenerated = ago(5m),
+         AppId = "sample-app", UserAgent = "sample-browser", UserId = strcat("subject-", UserPrincipalName)
+| extend ResultType = case(Interactive, "0", UserPrincipalName == "blocked-attempt", "Failure", "Success")
+| extend DeviceDetail = bag_pack("deviceId", DeviceId, "isManaged", Managed, "isCompliant", Managed,
+                                 "operatingSystem", "Windows", "browser", "Edge"),
+         LocationDetails = bag_pack("geoCoordinates", bag_pack("latitude", Latitude, "longitude", 0.0))
+| project-away DeviceId, Managed, Latitude;
+let FixtureInteractive = FixtureSignIns | where Interactive | project-away Interactive;
+let FixtureNonInteractive = FixtureSignIns | where not(Interactive)
+| extend DeviceDetail = tostring(DeviceDetail), LocationDetails = tostring(LocationDetails)
+| project-away Interactive;
+let FixtureRiskEvents = datatable(UserPrincipalName:string, CorrelationId:string, RiskEventType:string)
+[
+    "risk-correlated",   "risk-current",       "anomalousToken",
+    "risk-uncorrelated", "different-request",  "anomalousToken",
+    "earlier-replay",    "replay-old",         "anomalousToken",
+    "travel-risk",       "travel-new",         "mcasImpossibleTravel",
+    "shared-correlation", "shared-id",        "anomalousToken",
+    "blocked-attempt",   "blocked-new",       "anomalousToken",
+    "missing-correlation", "",               "anomalousToken"
+]
+| extend TimeGenerated = ago(9m);
+let FixtureAudit = datatable(Id:string, Result:string, ActorName:string, ActorId:string, TargetName:string, TargetId:string)
+[
+    "admin-target", "success", "admin", "admin-id", "risk-correlated", "subject-risk-correlated",
+    "actor-and-target", "success", "risk-correlated", "subject-risk-correlated", "risk-correlated", "subject-risk-correlated",
+    "failed-change", "failure", "admin", "admin-id", "risk-correlated", "subject-risk-correlated",
+    "different-user", "success", "admin", "admin-id", "risk-correlated", "unrelated-id",
+    "blocked-sign-in", "success", "admin", "admin-id", "blocked-attempt", "subject-blocked-attempt"
+]
+| extend TimeGenerated = ago(8m), ActivityDateTime = ago(9m), OperationName = "Admin registered security info",
+         CorrelationId = strcat("audit-", Id),
+         InitiatedBy = bag_pack("user", bag_pack("id", ActorId, "userPrincipalName", ActorName)),
+         TargetResources = pack_array(bag_pack("type", "User", "id", TargetId, "userPrincipalName", TargetName));
+'@
+
+$expected = [ordered]@{
+    'risk-correlated'   = @{ Verdict = 'HIGH_SUSPICION'; Escalate = $true;  AlertCount = 1 }
+    'risk-uncorrelated' = @{ Verdict = 'HIGH_SUSPICION'; Escalate = $false; AlertCount = 0 }
+    'managed-fast-hop'  = @{ Verdict = 'LIKELY_BENIGN';   Escalate = $false; AlertCount = 0; Velocity = 'Strong' }
+    'managed-asn-pivot' = @{ Verdict = 'LOW_SUSPICION';  Escalate = $false; AlertCount = 0 }
+    'missing-device'    = @{ Verdict = 'INVESTIGATE';    Escalate = $false; AlertCount = 0 }
+    'same-ip'           = @{ Verdict = $null }
+    'earlier-replay'    = @{ Verdict = 'INVESTIGATE';    Escalate = $false; AlertCount = 1; Replay = $true }
+    'travel-risk'       = @{ Verdict = 'INVESTIGATE';    Escalate = $false; AlertCount = 1; Replay = $false }
+    'shared-correlation' = @{ Verdict = 'HIGH_SUSPICION'; Escalate = $true; AlertCount = 1 }
+    'blocked-attempt'   = @{ Verdict = $null }
+    'missing-correlation' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0 }
+}
+$queryNames = @('starlink-hop-vs-replay.kql', 'same-session-ip-hop-sentinel.kql')
+$failures = 0
+
+foreach ($queryName in $queryNames) {
+    try {
+        $hunt = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "queries/sentinel/$queryName")
+        # Replace table references while keeping the hunt's detection logic intact.
+        $hunt = $hunt -creplace '\bSigninLogs\b', 'FixtureInteractive' -creplace
+            '\bAADNonInteractiveUserSignInLogs\b', 'FixtureNonInteractive' -creplace
+            '\bAADUserRiskEvents\b', 'FixtureRiskEvents'
+        $query = $fixture, $hunt, '| project UserPrincipalName, TriageVerdict, Escalate, AlertCount, VelocityFlag, HighRiskReplayIndicator' -join "`n"
+        $result = Invoke-AzOperationalInsightsQuery -WorkspaceId $WorkspaceId -Query $query -DefaultProfile $AzContext
+        if ($result.Error) {
+            throw "Log Analytics returned an incomplete result. $($result.Error)"
+        }
+        $rows = @($result.Results)
+    }
+    catch {
+        $failures++
+        [pscustomobject]@{ Query = $queryName; Case = 'Execution'; Status = 'FAIL'; Detail = $_.Exception.Message }
+        continue
+    }
+
+    foreach ($name in $expected.Keys) {
+        $case = $expected[$name]
+        $matchesForCase = @($rows | Where-Object UserPrincipalName -EQ $name)
+        $expectedRows = [int]($null -ne $case.Verdict)
+        $passed = $matchesForCase.Count -eq $expectedRows
+        $detail = "Expected $expectedRows row(s), got $($matchesForCase.Count)."
+        if ($expectedRows -eq 1 -and $matchesForCase.Count -eq 1) {
+            $row = $matchesForCase[0]
+            $passed = $row.TriageVerdict -eq $case.Verdict -and
+                ([string]$row.Escalate) -eq ([string]$case.Escalate) -and
+                ([string]$row.AlertCount) -eq ([string]$case.AlertCount) -and
+                (-not $case.Velocity -or $row.VelocityFlag -eq $case.Velocity) -and
+                (-not $case.ContainsKey('Replay') -or ([string]$row.HighRiskReplayIndicator) -eq ([string]$case.Replay))
+            $detail = "Verdict=$($row.TriageVerdict), Escalate=$($row.Escalate), RiskEvents=$($row.AlertCount), Velocity=$($row.VelocityFlag)"
+        }
+        if (-not $passed) { $failures++ }
+        [pscustomobject]@{ Query = $queryName; Case = $name; Status = ('FAIL', 'PASS')[[int]$passed]; Detail = $detail }
+    }
+
+    $unexpectedCount = @($rows | Where-Object { $_.UserPrincipalName -notin $expected.Keys }).Count
+    if ($unexpectedCount) {
+        $failures++
+        [pscustomobject]@{ Query = $queryName; Case = 'Unexpected results'; Status = 'FAIL'; Detail = "$unexpectedCount unexpected row(s)." }
+    }
+}
+
+$auditFile = 'post-hop-persistence-audit.kql'
+try {
+    $audit = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "queries/remediation/$auditFile")
+    $audit = $audit -creplace '\bSigninLogs\b', 'FixtureInteractive' -creplace
+        '\bAADNonInteractiveUserSignInLogs\b', 'FixtureNonInteractive' -creplace
+        '\bAuditLogs\b', 'FixtureAudit'
+    $auditProjection = @'
+| mv-expand AuditEvidence
+| project UserPrincipalName, OperationCount, AuditId = tostring(AuditEvidence.Id), Result = tostring(AuditEvidence.Result),
+          IsActor = set_has_element(AuditEvidence.Relationships, "Actor"),
+          IsTarget = set_has_element(AuditEvidence.Relationships, "Target")
+'@
+    $query = $fixture, $audit, $auditProjection -join "`n"
+    $result = Invoke-AzOperationalInsightsQuery -WorkspaceId $WorkspaceId -Query $query -DefaultProfile $AzContext
+    if ($result.Error) {
+        throw "Log Analytics returned an incomplete result. $($result.Error)"
+    }
+    $rows = @($result.Results)
+    $targetOnly = @($rows | Where-Object AuditId -EQ 'admin-target')
+    $bothRoles = @($rows | Where-Object AuditId -EQ 'actor-and-target')
+    $passed = $rows.Count -eq 2 -and $targetOnly.Count -eq 1 -and $bothRoles.Count -eq 1 -and
+        ([string]$targetOnly[0].IsActor) -eq 'False' -and ([string]$targetOnly[0].IsTarget) -eq 'True' -and
+        ([string]$bothRoles[0].IsActor) -eq 'True' -and ([string]$bothRoles[0].IsTarget) -eq 'True' -and
+        @($rows | Where-Object {
+            $_.UserPrincipalName -ne 'risk-correlated' -or $_.OperationCount -ne 2 -or $_.Result -ne 'success'
+        }).Count -eq 0
+    if (-not $passed) { $failures++ }
+    [pscustomobject]@{
+        Query = $auditFile
+        Case = 'Successful actor and target evidence'
+        Status = ('FAIL', 'PASS')[[int]$passed]
+        Detail = "Expected two successful audit events for the affected user. Returned $($rows.Count) row(s)."
+    }
+}
+catch {
+    $failures++
+    [pscustomobject]@{ Query = $auditFile; Case = 'Execution'; Status = 'FAIL'; Detail = $_.Exception.Message }
+}
+
+if ($failures) {
+    throw "$failures Sentinel sample checks failed. Review the case details above."
+}

@@ -4,53 +4,76 @@
 // MITRE:    T1550.001 Use Alternate Authentication Material: Application Access Token
 //           T1539     Steal Web Session Cookie
 //           T1557     Adversary-in-the-Middle
-// Tables:   AADSignInEventsBeta, DeviceInfo, AlertEvidence, AlertInfo
-// Params:   lookback, correlationWindow, starlinkAsn
+// Tables:   EntraIdSignInEvents, DeviceInfo, AlertEvidence, AlertInfo
+// Params:   lookback, correlationWindow, starlinkAsn, starlinkIPv4Ranges, starlinkIPv6Ranges
 // Version:  1.0.0
 // License:  MIT (see LICENSE)
 // Note:     Joins AlertEvidence to AlertInfo on AlertId, then correlates by AccountUpn
 //           with Starlink sign-ins inside correlationWindow of the alert evidence.
-//           Every row has at least one alert, so HIGH_SUSPICION rows are escalated.
+//           Immediate escalation requires impacted device evidence for the same account.
 // ============================================================================
 let lookback = 14d;
 let correlationWindow = 2h;
 let starlinkAsn = 14593;
+// Supply current AS14593 announcements for IP families without native ASN data.
+let starlinkIPv4Ranges = dynamic([]);
+let starlinkIPv6Ranges = dynamic([]);
+let classifyNetwork = (ip:string, asn:int) {
+    let inIPv4 = iff(array_length(starlinkIPv4Ranges) > 0, ipv4_is_in_any_range(ip, starlinkIPv4Ranges), bool(null));
+    let inIPv6 = iff(ip contains ":" and not(ipv6_is_in_range(ip, "::ffff:0:0/96")) and array_length(starlinkIPv6Ranges) > 0,
+                    ipv6_is_in_any_range(ip, starlinkIPv6Ranges), bool(null));
+    case(asn == starlinkAsn, "Starlink", asn > 0, "Other",
+         inIPv4 or inIPv6, "Starlink", isnotnull(inIPv4) or isnotnull(inIPv6), "Other", "Unknown")
+};
 let deviceInventory = DeviceInfo
 | where Timestamp > ago(lookback)
 | where isnotempty(AadDeviceId)
-| summarize arg_max(Timestamp, DeviceName, OnboardingStatus, OSPlatform, OSVersion, ClientVersion, JoinType) by AadDeviceId
-| project-rename DeviceInventoryTime = Timestamp, MdeDeviceName = DeviceName, MdeOnboardingStatus = OnboardingStatus, MdeOSPlatform = OSPlatform, MdeOSVersion = OSVersion, MdeClientVersion = ClientVersion, MdeJoinType = JoinType;
-let starlinkSignIns = AADSignInEventsBeta
-| where Timestamp > ago(lookback)
+| summarize arg_max(Timestamp, DeviceId, OnboardingStatus) by AadDeviceId
+| project AadDeviceId, MdeDeviceId = DeviceId, MdeOnboardingStatus = OnboardingStatus;
+let starlinkSignIns = EntraIdSignInEvents
+| where Timestamp > ago(lookback) and ErrorCode == 0
 | where isnotempty(AccountUpn)
-| where toint(NetworkAutonomousSystemNumber) == starlinkAsn
-| join kind=leftouter (deviceInventory) on $left.EntraDeviceId == $right.AadDeviceId
-| extend MdeOnboardingStatus = coalesce(MdeOnboardingStatus, "NotInInventory")
-| extend Trusted = coalesce(tolower(tostring(IsCompliant)) == "true" and isnotempty(DeviceTrustType) and MdeOnboardingStatus == "Onboarded", false)
-| project SignInTime = Timestamp, AccountUpn, IPAddress, EntraDeviceId, MdeOnboardingStatus, Trusted;
+| extend AccountUpn = tolower(AccountUpn)
+| extend ASN = toint(column_ifexists("NetworkAutonomousSystemNumber", int(null)))
+| extend NetworkClass = classifyNetwork(IPAddress, ASN)
+| where NetworkClass == "Starlink"
+| join kind=leftouter (deviceInventory) on $left.EntraIdDeviceId == $right.AadDeviceId
+| extend Posture = case(
+    IsCompliant == 0 or IsManaged == 0 or (isnotempty(MdeOnboardingStatus) and MdeOnboardingStatus != "Onboarded"), "Untrusted",
+    IsCompliant == 1 and IsManaged == 1 and isnotempty(DeviceTrustType) and MdeOnboardingStatus == "Onboarded", "Trusted",
+    "Unknown")
+| project SignInTime = Timestamp, AccountUpn, IPAddress, EntraIdDeviceId, MdeDeviceId,
+          MdeOnboardingStatus = coalesce(MdeOnboardingStatus, "NotInInventory"), Posture;
 let alerts = AlertEvidence
 | where Timestamp > ago(lookback)
 | where isnotempty(AccountUpn)
-| project AlertId, AccountUpn, EvidenceTime = Timestamp
+| project AlertId, AccountUpn = tolower(AccountUpn), EvidenceTime = Timestamp, DeviceId, EvidenceRole
 | join kind=inner (
     AlertInfo
     | where Timestamp > ago(lookback)
-    | project AlertId, IncidentId, Title, Category, Severity, ServiceSource, Timestamp
+    | project AlertId, IncidentId = tostring(column_ifexists("IncidentId", "")), Title, Category, Severity, ServiceSource, Timestamp
 ) on AlertId
-| summarize FirstEvidence = min(EvidenceTime), Timestamp = min(Timestamp) by AlertId, AccountUpn, IncidentId, Title, Category, Severity, ServiceSource;
+| summarize FirstEvidence = min(EvidenceTime), Timestamp = min(Timestamp),
+    ImpactedMdeDevices = make_set_if(DeviceId, EvidenceRole =~ "Impacted" and isnotempty(DeviceId))
+    by AlertId, AccountUpn, IncidentId, Title, Category, Severity, ServiceSource;
 let correlated = alerts
 | join kind=inner (starlinkSignIns) on AccountUpn
 | where SignInTime between ((FirstEvidence - correlationWindow) .. (FirstEvidence + correlationWindow))
-| summarize StarlinkSignInsInWindow = count(), UntrustedStarlinkInWindow = countif(not(Trusted)), NonOnboardedInWindow = countif(MdeOnboardingStatus != "Onboarded"), StarlinkIPs = make_set(IPAddress, 10), EntraDeviceIds = make_set(EntraDeviceId, 10), MdeStatuses = make_set(MdeOnboardingStatus, 5) by AccountUpn, AlertId, IncidentId, Title, Category, Severity, ServiceSource, FirstEvidence, Timestamp;
+| summarize StarlinkSignInsInWindow = count(), UntrustedStarlinkInWindow = countif(Posture == "Untrusted"),
+    UnknownPostureInWindow = countif(Posture == "Unknown"),
+    UntrustedImpactedSignIns = countif(Posture == "Untrusted" and isnotempty(MdeDeviceId) and set_has_element(ImpactedMdeDevices, MdeDeviceId)),
+    NonOnboardedInWindow = countif(MdeOnboardingStatus !in ("Onboarded", "NotInInventory")),
+    StarlinkIPs = make_set(IPAddress, 10), EntraIdDeviceIds = make_set(EntraIdDeviceId, 10), MdeStatuses = make_set(MdeOnboardingStatus, 5)
+    by AccountUpn, AlertId, IncidentId, Title, Category, Severity, ServiceSource, FirstEvidence, Timestamp;
 correlated
 | extend IsTravelAlert = Title has_any ("impossible travel", "unlikely travel", "atypical travel")
 | extend IsReplayAlert = Title has_any ("anomalous token", "token replay", "adversary-in-the-middle", "aitm", "session cookie")
 | extend TriageVerdict = case(
     UntrustedStarlinkInWindow > 0, "HIGH_SUSPICION",
-    IsReplayAlert or (Severity in ("High", "Critical") and not(IsTravelAlert)), "INVESTIGATE",
+    UnknownPostureInWindow > 0 or IsReplayAlert or (Severity in~ ("High", "Critical") and not(IsTravelAlert)), "INVESTIGATE",
     IsTravelAlert, "LIKELY_BENIGN",
     "LOW_SUSPICION")
-| extend Escalate = TriageVerdict == "HIGH_SUSPICION"
-| extend Evidence = strcat("Alert ", AlertId, " (", Title, ") | Severity=", Severity, " | Starlink sign-ins in window=", tostring(StarlinkSignInsInWindow), " | untrusted=", tostring(UntrustedStarlinkInWindow), " | non-onboarded=", tostring(NonOnboardedInWindow), " | IPs=", tostring(StarlinkIPs))
-| project TriageVerdict, Escalate, AccountUpn, AlertId, IncidentId, Title, Category, Severity, ServiceSource, Timestamp, FirstEvidence, StarlinkSignInsInWindow, UntrustedStarlinkInWindow, NonOnboardedInWindow, StarlinkIPs, EntraDeviceIds, MdeStatuses, Evidence
+| extend Escalate = TriageVerdict == "HIGH_SUSPICION" and UntrustedImpactedSignIns > 0
+| extend Evidence = strcat("Alert ", AlertId, " (", Title, ") | Severity=", Severity, " | Starlink sign-ins in window=", tostring(StarlinkSignInsInWindow), " | untrusted=", tostring(UntrustedStarlinkInWindow), " | unknown posture=", tostring(UnknownPostureInWindow), " | impacted device matches=", tostring(UntrustedImpactedSignIns), " | IPs=", tostring(StarlinkIPs))
+| project TriageVerdict, Escalate, IsReplayAlert, AccountUpn, AlertId, IncidentId, Title, Category, Severity, ServiceSource, Timestamp, FirstEvidence, StarlinkSignInsInWindow, UntrustedStarlinkInWindow, UnknownPostureInWindow, UntrustedImpactedSignIns, NonOnboardedInWindow, StarlinkIPs, EntraIdDeviceIds, MdeStatuses, Evidence
 | order by TriageVerdict asc, Timestamp desc

@@ -1,0 +1,2 @@
+# Local validation scripts and configuration tied to a specific Azure tenant.
+/tests/local/

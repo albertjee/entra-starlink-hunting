@@ -1,7 +1,7 @@
 // ============================================================================
 // Title:    Preflight: Sentinel Schema Verification
 // Severity: Informational
-// Tables:   SigninLogs, AADNonInteractiveUserSignInLogs, AADUserRiskEvents
+// Tables:   SigninLogs, AADNonInteractiveUserSignInLogs, AADUserRiskEvents, AuditLogs
 // Purpose:  Confirm the columns the Sentinel queries depend on exist in this
 //           workspace with the expected type. Run it before deploying rules.
 // Output:   One row per expected column.
@@ -16,7 +16,10 @@
 let expected = datatable(TableName:string, ColumnName:string, ExpectedType:string, Required:bool)
 [
     "SigninLogs", "TimeGenerated", "datetime", true,
+    "SigninLogs", "CreatedDateTime", "datetime", true,
     "SigninLogs", "UserPrincipalName", "string", true,
+    "SigninLogs", "UserId", "string", true,
+    "SigninLogs", "ResultType", "string", true,
     "SigninLogs", "CorrelationId", "string", true,
     "SigninLogs", "IPAddress", "string", true,
     "SigninLogs", "AutonomousSystemNumber", "any", true,
@@ -26,7 +29,10 @@ let expected = datatable(TableName:string, ColumnName:string, ExpectedType:strin
     "SigninLogs", "UserAgent", "string", true,
     "SigninLogs", "AppId", "string", true,
     "AADNonInteractiveUserSignInLogs", "TimeGenerated", "datetime", true,
+    "AADNonInteractiveUserSignInLogs", "CreatedDateTime", "datetime", true,
     "AADNonInteractiveUserSignInLogs", "UserPrincipalName", "string", true,
+    "AADNonInteractiveUserSignInLogs", "UserId", "string", true,
+    "AADNonInteractiveUserSignInLogs", "ResultType", "string", true,
     "AADNonInteractiveUserSignInLogs", "CorrelationId", "string", true,
     "AADNonInteractiveUserSignInLogs", "IPAddress", "string", true,
     "AADNonInteractiveUserSignInLogs", "AutonomousSystemNumber", "any", true,
@@ -38,12 +44,21 @@ let expected = datatable(TableName:string, ColumnName:string, ExpectedType:strin
     "AADUserRiskEvents", "TimeGenerated", "datetime", true,
     "AADUserRiskEvents", "UserPrincipalName", "string", true,
     "AADUserRiskEvents", "CorrelationId", "string", true,
-    "AADUserRiskEvents", "RiskEventType", "string", true
+    "AADUserRiskEvents", "RiskEventType", "string", true,
+    "AuditLogs", "TimeGenerated", "datetime", true,
+    "AuditLogs", "ActivityDateTime", "datetime", true,
+    "AuditLogs", "Id", "string", true,
+    "AuditLogs", "OperationName", "string", true,
+    "AuditLogs", "Result", "string", true,
+    "AuditLogs", "InitiatedBy", "dynamic", true,
+    "AuditLogs", "TargetResources", "dynamic", true,
+    "AuditLogs", "CorrelationId", "string", true
 ];
 let actual = union isfuzzy=true
     (SigninLogs | getschema | extend TableName = "SigninLogs"),
     (AADNonInteractiveUserSignInLogs | getschema | extend TableName = "AADNonInteractiveUserSignInLogs"),
-    (AADUserRiskEvents | getschema | extend TableName = "AADUserRiskEvents")
+    (AADUserRiskEvents | getschema | extend TableName = "AADUserRiskEvents"),
+    (AuditLogs | getschema | extend TableName = "AuditLogs")
 | project TableName, ColumnName, ActualType = ColumnType;
 expected
 | join kind=leftouter actual on TableName, ColumnName

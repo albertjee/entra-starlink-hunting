@@ -67,7 +67,7 @@ foreach ($kql in $kqlFiles) {
 # 3. Sentinel vs. Defender XDR schema isolation
 # queries/preflight/*.kql are intentionally excluded: they inspect both schemas by design.
 $sentinelFiles = Get-ChildItem -Path (Join-Path $RepoRoot "queries/sentinel") -Filter "*.kql" -File -ErrorAction SilentlyContinue
-$xdrOnlyTokens = @('\bAADSignInEventsBeta\b', '\bAccountUpn\b', '\bEntraDeviceId\b', '\bNetworkAutonomousSystemNumber\b')
+$xdrOnlyTokens = @('\bEntraIdSignInEvents\b', '\bAccountUpn\b', '\bEntraIdDeviceId\b', '\bNetworkAutonomousSystemNumber\b')
 
 foreach ($sf in $sentinelFiles) {
     $content = Get-Content -LiteralPath $sf.FullName -Raw

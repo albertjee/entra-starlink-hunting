@@ -4,8 +4,8 @@
 // MITRE:    T1550.001 Use Alternate Authentication Material: Application Access Token
 //           T1539     Steal Web Session Cookie
 //           T1557     Adversary-in-the-Middle
-// Tables:   AADSignInEventsBeta, DeviceInfo, AlertEvidence
-// Params:   lookback, hopWindow, starlinkAsn
+// Tables:   EntraIdSignInEvents, DeviceInfo, AlertEvidence
+// Params:   lookback, hopWindow, starlinkAsn, starlinkIPv4Ranges, starlinkIPv6Ranges
 // Version:  1.0.0
 // License:  MIT (see LICENSE)
 // Note:     Device-posture-first. Each Starlink (AS14593) sign-in is enriched with the
@@ -17,6 +17,16 @@ let lookback = 14d;
 let hopWindow = 2h;
 let hopSeconds = tolong(hopWindow / 1s);
 let starlinkAsn = 14593;
+// Supply current AS14593 announcements for IP families without native ASN data.
+let starlinkIPv4Ranges = dynamic([]);
+let starlinkIPv6Ranges = dynamic([]);
+let classifyNetwork = (ip:string, asn:int) {
+    let inIPv4 = iff(array_length(starlinkIPv4Ranges) > 0, ipv4_is_in_any_range(ip, starlinkIPv4Ranges), bool(null));
+    let inIPv6 = iff(ip contains ":" and not(ipv6_is_in_range(ip, "::ffff:0:0/96")) and array_length(starlinkIPv6Ranges) > 0,
+                    ipv6_is_in_any_range(ip, starlinkIPv6Ranges), bool(null));
+    case(asn == starlinkAsn, "Starlink", asn > 0, "Other",
+         inIPv4 or inIPv6, "Starlink", isnotnull(inIPv4) or isnotnull(inIPv6), "Other", "Unknown")
+};
 let deviceInventory = DeviceInfo
 | where Timestamp > ago(lookback)
 | where isnotempty(AadDeviceId)
@@ -26,38 +36,40 @@ let alertCounts = AlertEvidence
 | where Timestamp > ago(lookback)
 | where isnotempty(AccountUpn)
 | summarize AlertCount = dcount(AlertId) by AccountUpn;
-AADSignInEventsBeta
-| where Timestamp > ago(lookback)
-| where isnotempty(AccountUpn)
-| extend ASN = toint(NetworkAutonomousSystemNumber)
-| join kind=leftouter (deviceInventory) on $left.EntraDeviceId == $right.AadDeviceId
+EntraIdSignInEvents
+| where Timestamp > ago(lookback) and ErrorCode == 0
+| where isnotempty(AccountUpn) and isnotempty(IPAddress)
+| extend ASN = toint(column_ifexists("NetworkAutonomousSystemNumber", int(null)))
+| extend NetworkClass = classifyNetwork(IPAddress, ASN)
+| join kind=leftouter (deviceInventory) on $left.EntraIdDeviceId == $right.AadDeviceId
 | project-away AadDeviceId
-| order by AccountUpn asc, Timestamp asc
+| order by AccountUpn asc, Timestamp asc, ReportId asc
 | serialize
-| extend PrevUpn = prev(AccountUpn), PrevTs = prev(Timestamp), PrevAsn = prev(ASN), PrevIp = prev(IPAddress), PrevDevice = prev(EntraDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser)
-| extend NextUpn = next(AccountUpn), NextTs = next(Timestamp), NextAsn = next(ASN)
+| extend PrevUpn = prev(AccountUpn), PrevTs = prev(Timestamp), PrevAsn = prev(ASN), PrevNetwork = prev(NetworkClass), PrevDevice = prev(EntraIdDeviceId), PrevOs = prev(OSPlatform), PrevBrowser = prev(Browser)
+| extend NextUpn = next(AccountUpn), NextTs = next(Timestamp), NextNetwork = next(NetworkClass)
 | extend PrevWithin = coalesce(PrevUpn == AccountUpn and (datetime_diff("second", Timestamp, PrevTs) between (0 .. hopSeconds)), false)
 | extend NextWithin = coalesce(NextUpn == AccountUpn and (datetime_diff("second", NextTs, Timestamp) between (0 .. hopSeconds)), false)
-| extend PivotNearby = coalesce((PrevWithin and PrevAsn != ASN) or (NextWithin and NextAsn != ASN), false)
-| extend DeviceChanged = coalesce(PrevWithin and PrevDevice != EntraDeviceId, false)
+| extend PivotNearby = (PrevWithin and PrevNetwork == "Other") or (NextWithin and NextNetwork == "Other")
+| extend UnknownNetworkNearby = (PrevWithin and PrevNetwork == "Unknown") or (NextWithin and NextNetwork == "Unknown")
+| extend DeviceChanged = coalesce(PrevWithin and PrevDevice != EntraIdDeviceId, false)
 | extend OsBrowserDiverged = coalesce(PrevWithin and (PrevOs != OSPlatform or PrevBrowser != Browser), false)
 | extend PostureState = case(
-    isempty(EntraDeviceId), "NoDeviceIdentity",
+    isempty(EntraIdDeviceId), "NoDeviceIdentity",
     coalesce(MdeOnboardingStatus, "") != "Onboarded", "NotMdeOnboarded",
-    tolower(tostring(IsCompliant)) != "true", "Uncompliant",
-    isempty(DeviceTrustType), "Unmanaged",
+    coalesce(IsManaged, 0) != 1 or isempty(DeviceTrustType), "Unmanaged",
+    coalesce(IsCompliant, 0) != 1, "Noncompliant",
     "Trusted")
-| where ASN == starlinkAsn
+| where NetworkClass == "Starlink"
 | join kind=leftouter (alertCounts) on AccountUpn
 | extend AlertCount = coalesce(AlertCount, 0)
 | extend Unmanaged = PostureState in ("NoDeviceIdentity", "NotMdeOnboarded", "Unmanaged")
 | extend TriageVerdict = case(
     (PivotNearby and Unmanaged) or ((DeviceChanged or OsBrowserDiverged) and Unmanaged), "HIGH_SUSPICION",
-    isempty(EntraDeviceId) or isempty(OSPlatform) or isempty(ASN), "INVESTIGATE",
+    isempty(EntraIdDeviceId) or isempty(OSPlatform) or UnknownNetworkNearby, "INVESTIGATE",
     PostureState == "Trusted" and not(PivotNearby) and not(DeviceChanged) and not(OsBrowserDiverged) and AlertCount == 0, "LIKELY_BENIGN",
     PostureState == "Trusted" and PivotNearby and not(DeviceChanged) and not(OsBrowserDiverged) and AlertCount == 0, "LOW_SUSPICION",
     "INVESTIGATE")
 | extend Escalate = TriageVerdict == "HIGH_SUSPICION" and AlertCount > 0
-| extend Evidence = strcat("ASN ", tostring(PrevAsn), " -> ", tostring(ASN), " | Posture=", PostureState, " | MDE=", coalesce(MdeOnboardingStatus, "NotInInventory"), " | Pivot=", tostring(PivotNearby), " | DeviceChanged=", tostring(DeviceChanged), " | OsBrowserDiverged=", tostring(OsBrowserDiverged), " | Alerts=", tostring(AlertCount))
-| project TriageVerdict, Escalate, Timestamp, AccountUpn, IPAddress, ASN, EntraDeviceId, MdeDeviceName, MdeOnboardingStatus, MdeOSPlatform, MdeOSVersion, MdeJoinType, DeviceTrustType, IsCompliant, OSPlatform, Browser, Application, SessionId, PostureState, PivotNearby, DeviceChanged, OsBrowserDiverged, AlertCount, Evidence
+| extend Evidence = strcat("ASN ", tostring(PrevAsn), " -> ", tostring(ASN), " | PreviousNetwork=", PrevNetwork, " | Posture=", PostureState, " | MDE=", coalesce(MdeOnboardingStatus, "NotInInventory"), " | Pivot=", tostring(PivotNearby), " | DeviceChanged=", tostring(DeviceChanged), " | OsBrowserDiverged=", tostring(OsBrowserDiverged), " | Alerts=", tostring(AlertCount))
+| project TriageVerdict, Escalate, Timestamp, ReportId, AccountUpn, IPAddress, ASN, NetworkClass, EntraIdDeviceId, MdeDeviceName, MdeOnboardingStatus, MdeOSPlatform, MdeOSVersion, MdeJoinType, DeviceTrustType, IsCompliant, OSPlatform, Browser, Application, SessionId, PostureState, PivotNearby, DeviceChanged, OsBrowserDiverged, AlertCount, Evidence
 | order by TriageVerdict asc, Timestamp desc

@@ -1,7 +1,7 @@
 // ============================================================================
 // Title:    Preflight: Defender XDR Schema Verification
 // Severity: Informational
-// Tables:   AADSignInEventsBeta, DeviceInfo, AlertInfo, AlertEvidence
+// Tables:   EntraIdSignInEvents, DeviceInfo, AlertInfo, AlertEvidence
 // Purpose:  Confirm exact column names and types the XDR queries depend on.
 //           Run block 1 first, then block 2 as its own query.
 // Output:   Block 1: one row per expected column.
@@ -10,30 +10,31 @@
 //           isnotnull, or column_ifexists) rather than assuming a type.
 // Version:  1.0.0
 // License:  MIT (see LICENSE)
-// Note:     Migration: Microsoft is moving Entra sign-in data to EntraIdSignInEvents.
-//           This check covers AADSignInEventsBeta only. If your tenant has both,
-//           verify EntraIdSignInEvents with the same method and keep sources consistent.
-//           This is a live check. Repository scripts cannot run it.
+// Note:     Native ASN and IncidentId are optional. Use block 2 to verify network coverage.
 // ============================================================================
 let expected = datatable(TableName:string, ColumnName:string, ExpectedType:string, Required:bool)
 [
-    "AADSignInEventsBeta", "Timestamp", "datetime", true,
-    "AADSignInEventsBeta", "AccountUpn", "string", true,
-    "AADSignInEventsBeta", "AccountObjectId", "string", false,
-    "AADSignInEventsBeta", "IPAddress", "string", true,
-    "AADSignInEventsBeta", "EntraDeviceId", "string", true,
-    "AADSignInEventsBeta", "NetworkAutonomousSystemNumber", "int", true,
-    "AADSignInEventsBeta", "IsCompliant", "any", true,
-    "AADSignInEventsBeta", "DeviceTrustType", "string", true,
-    "AADSignInEventsBeta", "OSPlatform", "string", true,
-    "AADSignInEventsBeta", "Browser", "string", true,
-    "AADSignInEventsBeta", "Application", "string", true,
-    "AADSignInEventsBeta", "SessionId", "string", true,
-    "AADSignInEventsBeta", "UserAgent", "string", false,
-    "AADSignInEventsBeta", "Latitude", "any", false,
-    "AADSignInEventsBeta", "Longitude", "any", false,
+    "EntraIdSignInEvents", "Timestamp", "datetime", true,
+    "EntraIdSignInEvents", "AccountUpn", "string", true,
+    "EntraIdSignInEvents", "AccountObjectId", "string", false,
+    "EntraIdSignInEvents", "IPAddress", "string", true,
+    "EntraIdSignInEvents", "EntraIdDeviceId", "string", true,
+    "EntraIdSignInEvents", "NetworkAutonomousSystemNumber", "any", false,
+    "EntraIdSignInEvents", "IsCompliant", "int", true,
+    "EntraIdSignInEvents", "IsManaged", "int", true,
+    "EntraIdSignInEvents", "ErrorCode", "int", true,
+    "EntraIdSignInEvents", "ReportId", "string", true,
+    "EntraIdSignInEvents", "DeviceTrustType", "string", true,
+    "EntraIdSignInEvents", "OSPlatform", "string", true,
+    "EntraIdSignInEvents", "Browser", "string", true,
+    "EntraIdSignInEvents", "Application", "string", true,
+    "EntraIdSignInEvents", "SessionId", "string", true,
+    "EntraIdSignInEvents", "UserAgent", "string", false,
+    "EntraIdSignInEvents", "Latitude", "any", false,
+    "EntraIdSignInEvents", "Longitude", "any", false,
     "DeviceInfo", "Timestamp", "datetime", true,
     "DeviceInfo", "AadDeviceId", "string", true,
+    "DeviceInfo", "DeviceId", "string", true,
     "DeviceInfo", "DeviceName", "string", true,
     "DeviceInfo", "OnboardingStatus", "string", true,
     "DeviceInfo", "OSPlatform", "string", true,
@@ -42,7 +43,7 @@ let expected = datatable(TableName:string, ColumnName:string, ExpectedType:strin
     "DeviceInfo", "JoinType", "string", true,
     "AlertInfo", "Timestamp", "datetime", true,
     "AlertInfo", "AlertId", "string", true,
-    "AlertInfo", "IncidentId", "string", true,
+    "AlertInfo", "IncidentId", "any", false,
     "AlertInfo", "Title", "string", true,
     "AlertInfo", "Category", "string", true,
     "AlertInfo", "Severity", "string", true,
@@ -50,10 +51,12 @@ let expected = datatable(TableName:string, ColumnName:string, ExpectedType:strin
     "AlertEvidence", "Timestamp", "datetime", true,
     "AlertEvidence", "AlertId", "string", true,
     "AlertEvidence", "AccountUpn", "string", true,
+    "AlertEvidence", "DeviceId", "string", true,
+    "AlertEvidence", "EvidenceRole", "string", true,
     "AlertEvidence", "EntityType", "string", false
 ];
 let actual = union isfuzzy=true
-    (AADSignInEventsBeta | getschema | extend TableName = "AADSignInEventsBeta"),
+    (EntraIdSignInEvents | getschema | extend TableName = "EntraIdSignInEvents"),
     (DeviceInfo | getschema | extend TableName = "DeviceInfo"),
     (AlertInfo | getschema | extend TableName = "AlertInfo"),
     (AlertEvidence | getschema | extend TableName = "AlertEvidence")
@@ -67,15 +70,33 @@ expected
     "OK")
 | project TableName, ColumnName, ExpectedType, ActualType, Required, Status
 | order by Status asc, TableName asc, ColumnName asc;
-// ---- Block 2 (run as its own query): value probe for guarded fields ----
-AADSignInEventsBeta
-| where Timestamp > ago(1d)
+// ---- Block 2 (run as its own query): value probe and network coverage ----
+let starlinkAsn = 14593;
+// Supply current AS14593 announcements for IP families without native ASN data.
+let starlinkIPv4Ranges = dynamic([]);
+let starlinkIPv6Ranges = dynamic([]);
+let classifyNetwork = (ip:string, asn:int) {
+    let inIPv4 = iff(array_length(starlinkIPv4Ranges) > 0, ipv4_is_in_any_range(ip, starlinkIPv4Ranges), bool(null));
+    let inIPv6 = iff(ip contains ":" and not(ipv6_is_in_range(ip, "::ffff:0:0/96")) and array_length(starlinkIPv6Ranges) > 0,
+                    ipv6_is_in_any_range(ip, starlinkIPv6Ranges), bool(null));
+    case(asn == starlinkAsn, "Starlink", asn > 0, "Other",
+         inIPv4 or inIPv6, "Starlink", isnotnull(inIPv4) or isnotnull(inIPv6), "Other", "Unknown")
+};
+EntraIdSignInEvents
+| where Timestamp > ago(1d) and ErrorCode == 0
 | take 5000
+| extend ASN = toint(column_ifexists("NetworkAutonomousSystemNumber", int(null)))
+| extend NetworkClass = classifyNetwork(IPAddress, ASN)
 | summarize
     RowsSampled = count(),
     LatitudeNonNull = countif(isnotnull(todouble(column_ifexists("Latitude", "")))),
     LongitudeNonNull = countif(isnotnull(todouble(column_ifexists("Longitude", "")))),
     UserAgentNonEmpty = countif(isnotempty(tostring(column_ifexists("UserAgent", "")))),
     SessionIdNonEmpty = countif(isnotempty(tostring(SessionId))),
-    EntraDeviceIdNonEmpty = countif(isnotempty(EntraDeviceId)),
-    AsnPresent = countif(toint(NetworkAutonomousSystemNumber) > 0)
+    EntraIdDeviceIdNonEmpty = countif(isnotempty(EntraIdDeviceId)),
+    AsnPresent = countif(ASN > 0),
+    StarlinkRows = countif(NetworkClass == "Starlink"),
+    UnknownNetworkRows = countif(NetworkClass == "Unknown"),
+    ClassifiedNetworkRows = countif(NetworkClass != "Unknown")
+| extend NetworkCoverage = case(RowsSampled == 0, "NO_DATA", ClassifiedNetworkRows == 0, "UNAVAILABLE",
+                                UnknownNetworkRows > 0, "PARTIAL", "AVAILABLE")

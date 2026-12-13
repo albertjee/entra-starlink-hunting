@@ -6,8 +6,11 @@ Routes Microsoft Entra logs to Log Analytics for this pack's Sentinel queries.
 Preview prints the requested setup without contacting Azure. Apply creates or
 reuses a workspace in an existing resource group and adds a tenant diagnostic
 setting. Preflight runs the repository's schema query against the workspace.
+Apply includes UserRiskEvents by default because both Sentinel hunts require it.
 ValidateQueries runs the Sentinel hunts and persistence audit, returning
 only their result counts or errors. Sign in with Connect-AzAccount first.
+ValidateSamples tests both Sentinel hunts and the persistence audit with synthetic data.
+ValidateXdrSamples tests the Defender XDR hunt logic with synthetic data in Log Analytics.
 #>
 [CmdletBinding()]
 param(
@@ -18,8 +21,8 @@ param(
     [string] $WorkspaceName,
     [string] $Location,
     [ValidatePattern('^[a-zA-Z0-9_-]+$')] [string] $DiagnosticSettingName = 'entra-starlink-test',
-    [switch] $IncludeUserRiskEvents,
-    [ValidateSet('Preview', 'Apply', 'Preflight', 'ValidateQueries')] [string] $Mode = 'Preview'
+    [switch] $IncludeUserRiskEvents = $true,
+    [ValidateSet('Preview', 'Apply', 'Preflight', 'ValidateQueries', 'ValidateSamples', 'ValidateXdrSamples')] [string] $Mode = 'Preview'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,7 +54,7 @@ if ($context.Tenant.Id -ne $TenantId.ToString() -or
 $workspace = Get-AzOperationalInsightsWorkspace -ResourceGroupName $ResourceGroupName -DefaultProfile $context |
     Where-Object Name -EQ $WorkspaceName
 
-if ($Mode -in @('Preflight', 'ValidateQueries') -and -not $workspace) {
+if ($Mode -in @('Preflight', 'ValidateQueries', 'ValidateSamples', 'ValidateXdrSamples') -and -not $workspace) {
     throw "Workspace '$WorkspaceName' was not found in '$ResourceGroupName'."
 }
 
@@ -66,6 +69,13 @@ if ($Mode -eq 'Preflight') {
     if ($rows.Status -contains 'MISSING' -or $rows.Status -contains 'TYPE_MISMATCH') {
         Write-Warning 'The preflight found missing required columns or type mismatches. Review the status rows before relying on detections.'
     }
+    return
+}
+
+if ($Mode -in @('ValidateSamples', 'ValidateXdrSamples')) {
+    $sampleFile = if ($Mode -eq 'ValidateXdrSamples') { 'Validate-XdrSample.ps1' } else { 'Validate-SentinelSample.ps1' }
+    $sampleTest = Join-Path $PSScriptRoot "tests/$sampleFile"
+    & $sampleTest -WorkspaceId $workspace.CustomerId -AzContext $context
     return
 }
 
@@ -105,8 +115,11 @@ switch ([int]$existing.StatusCode) {
         $setting = $existing.Content | ConvertFrom-Json
         $enabledCategories = @($setting.properties.logs | Where-Object enabled | ForEach-Object category)
         $missingCategories = @($categories | Where-Object { $_ -notin $enabledCategories })
-        if (-not $workspace -or $setting.properties.workspaceId -ne $workspace.ResourceId -or $missingCategories.Count) {
+        if (-not $workspace -or $setting.properties.workspaceId -ne $workspace.ResourceId) {
             throw "Diagnostic setting '$DiagnosticSettingName' already exists with a different destination or category configuration. Review it in Entra before proceeding."
+        }
+        if ($missingCategories.Count) {
+            throw "Enable the missing categories ($($missingCategories -join ', ')) on existing Entra diagnostic setting '$DiagnosticSettingName', then rerun Preflight after ingestion."
         }
         Write-Host "Diagnostic setting '$DiagnosticSettingName' already sends the requested categories to '$WorkspaceName'."
         return

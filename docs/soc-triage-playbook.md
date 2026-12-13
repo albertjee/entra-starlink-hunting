@@ -6,8 +6,8 @@ Every primary hunting query and alert-correlation query outputs a `TriageVerdict
 flowchart TD
     A[Hunt row or AlertInfo/AlertEvidence finding] --> B{TriageVerdict}
     B -->|HIGH_SUSPICION| C{Escalate = true?}
-    C -->|Yes| D[Immediate containment: revoke sessions and tokens]
-    C -->|No| E[Contain: revoke sessions, verify with user]
+    C -->|Yes| D[Immediate containment and user verification]
+    C -->|No| E[Verify sign-in and contain if denied or unresolved]
     D --> F[Hunt persistence: 2h post-hop window]
     E --> F
     B -->|LOW_SUSPICION| G[Verify failover with user out of band]
@@ -25,25 +25,28 @@ flowchart TD
 
 | Verdict | Meaning |
 |---|---|
-| `HIGH_SUSPICION` | An ASN shift with a Starlink or secondary ASN, paired with a blank or unmanaged device or a non-Onboarded MDE status. Also OS or User-Agent divergence on an unmanaged endpoint. `Escalate = true` when AlertCount > 0. |
+| `HIGH_SUSPICION` | An ASN shift with a Starlink or secondary ASN, paired with a blank or unmanaged device or a non-onboarded MDE status. Also OS or user-agent divergence on an unmanaged endpoint. |
 | `LOW_SUSPICION` | Same device and OS across dual-ISP or cellular failover (AS14593 plus a secondary ASN). Needs quick verification. |
-| `LIKELY_BENIGN` | Pure AS14593 gateway hops on one compliant, managed, MDE-onboarded endpoint, with consistent OS and browser and no high-risk replay indicator or alert. |
+| `LIKELY_BENIGN` | Pure AS14593 gateway hops with consistent device, OS, and browser and no correlated risk or alert. Sentinel verifies compliance and management from Entra. Defender XDR also checks MDE onboarding. The alert-correlation hunt has a separate travel-alert exception below. |
 | `INVESTIGATE` | Mixed network, partial telemetry, or multi-device anomalies that match none of the above. |
 
 ## Field meanings
 
-- `Escalate`: true only for `HIGH_SUSPICION` with at least one alert or correlated risk event.
-- `AlertCount`: distinct alerts for the account in lookback (XDR), or correlated Entra risk events (Sentinel). Any alert disqualifies `LIKELY_BENIGN`.
+- `Escalate`: for `HIGH_SUSPICION`, the sign-in hunts require a counted alert or risk event. The alert-correlation hunt requires matching impacted device evidence.
+- `AlertCount`: distinct alerts for the account in lookback (XDR), or Entra risk events correlated to either sign-in (Sentinel). Any counted event disqualifies `LIKELY_BENIGN` in the sign-in hunts.
 - `HighRiskReplayIndicator` (Sentinel): `anomalousToken` or `tokenIssuerAnomaly` risk events. Disqualifies `LIKELY_BENIGN`.
-- `PivotNearby` (XDR posture hunt), `StarlinkRiskCorrelated` (Sentinel hop): supporting evidence only. They do not change the verdict.
+- `PivotNearby` (XDR posture hunt) contributes to the verdict. `StarlinkRiskCorrelated` (Sentinel hop) summarizes travel and replay evidence.
 
 ## Alert-correlated findings (starlink-alert-correlation.kql)
 
 The alert query classifies each Starlink-correlated alert with the same verdict set.
+Immediate escalation requires the matching account and impacted device on the same alert evidence row. When evidence lists them separately, verify the relationship during triage.
 
 | Finding | Verdict | Action |
 |---|---|---|
-| Untrusted Starlink sign-in within window of the alert | `HIGH_SUSPICION` | Contain now. Revoke sessions and tokens. Hunt persistence. |
+| Untrusted Starlink sign-in matches an impacted device in the alert evidence for that account | `HIGH_SUSPICION` | Contain now. Revoke sessions and tokens. Hunt persistence. |
+| Untrusted Starlink sign-in shares the account and time window | `HIGH_SUSPICION` | Verify the relationship before containment unless there is replay evidence. |
+| Missing posture evidence and no confirmed untrusted sign-in | `INVESTIGATE` | Collect device and sign-in evidence before deciding. |
 | Replay-type alert (anomalous token, AiTM, session cookie) | `INVESTIGATE` | Revoke tokens as a precaution. Check sign-in timeline. Escalate to Tier 2. |
 | Non-travel High or Critical alert on a trusted device | `INVESTIGATE` | Review the alert on its own merits. Posture does not explain it. |
 | Travel alert on a trusted device, no replay indicator | `LIKELY_BENIGN` | Spot-check. Dismiss to tune baseline after confirmation. |
@@ -51,26 +54,27 @@ The alert query classifies each Starlink-correlated alert with the same verdict 
 
 ## Dismissal vs. revocation
 
-Dismiss a risk event or alert to tune the baseline only after the verdict and evidence support it. Revoke tokens and hunt persistence whenever a HIGH verdict or replay indicator appears.
+Dismiss a risk event or alert after confirming legitimate activity. Contain immediately for an escalated verdict or replay indicator. Verify an uncorroborated high verdict promptly and contain if the user denies the sign-in or the team cannot verify it.
 
 | Situation | Dismiss (baseline tuning) | Revoke and hunt |
 |---|---|---|
 | `LIKELY_BENIGN`, spot-check matches the user's pattern | Yes | No |
 | `LOW_SUSPICION`, user confirms failover | Yes | No |
-| `HIGH_SUSPICION`, any | No | Yes |
+| `HIGH_SUSPICION`, escalated | No | Yes, immediately |
+| `HIGH_SUSPICION`, without escalation | No | Yes if denied or unresolved after prompt verification |
 | `INVESTIGATE`, unexplained | No | Yes, if a replay indicator exists |
 | Replay-type alert, any verdict | No | Yes, as a precaution |
 
 ## HIGH_SUSPICION
 
-1. Confirm the hop. Review `Evidence` for ASN, IP, device, and OS changes.
-2. Contact the user out of band (phone or a known manager channel), not by replying to email.
-3. If the user did not sign in from the unmanaged endpoint, contain:
+1. Review `Evidence` for network, IP, device, and OS changes. Check whether the verdict is escalated or includes a replay indicator.
+2. Contact the user through a known out-of-band channel. If escalation or replay evidence is present, start containment immediately and contact the user in parallel.
+3. For an uncorroborated high verdict, contain if the user denies the sign-in or prompt verification leaves the activity unresolved. Use these containment steps:
    - Revoke all sessions and refresh tokens for the user.
    - Reset the password through secure reset, and re-register phishing-resistant MFA.
    - Disable the user if compromise is confirmed or unclear.
 4. Run `queries/remediation/post-hop-persistence-audit.kql` for the hop time and the 2 hours after it.
-5. For any persistence hit (new security info, admin registration, consent, or service principal app role), remove the artifact and review the principal's permissions.
+5. Review the audit event IDs, results, and actor or target relationships. Confirm that a successful change belongs to the incident before removing its artifact or changing permissions.
 6. Do not dismiss the Entra risk until containment is complete.
 
 ## LOW_SUSPICION
@@ -94,7 +98,7 @@ Dismiss a risk event or alert to tune the baseline only after the verdict and ev
 
 ## Evidence to collect
 
-- Sign-in rows: timestamps, IP, ASN, device ID, OS, browser, user agent, app, and session identifiers.
+- Sign-in rows: timestamps, IP, ASN or network classification, device ID, OS, browser, user agent, app, session identifiers, and authentication outcome. Review blocked and failed attempts in the original logs alongside the successful sign-ins used by the hunts.
 - Alert rows: AlertId, IncidentId, Title, Category, Severity, ServiceSource, and timestamps.
 - Risk events: type, detection time, and state.
 - Device record: compliance, management, trust type, and MDE onboarding status.

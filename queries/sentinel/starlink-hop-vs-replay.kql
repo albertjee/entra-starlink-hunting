@@ -18,6 +18,10 @@ let hopSeconds = tolong(hopWindow / 1s);
 let velocityThresholdKmH = 900.0;
 let starlinkAsn = "14593";
 // Normalize the JSON columns before union so their source types cannot split them.
+let riskBySignIn = AADUserRiskEvents
+| where TimeGenerated > ago(lookback) and isnotempty(CorrelationId) and isnotempty(UserPrincipalName)
+| extend UserPrincipalName = tolower(UserPrincipalName)
+| summarize RiskEventCount = count(), RiskEvents = make_set(RiskEventType) by UserPrincipalName, CorrelationId;
 let signIns = union isfuzzy=true
     (SigninLogs
         | extend DeviceDetail = parse_json(column_ifexists("DeviceDetail", dynamic(null))),
@@ -26,7 +30,9 @@ let signIns = union isfuzzy=true
         | extend DeviceDetail = parse_json(column_ifexists("DeviceDetail", dynamic(null))),
                  LocationDetails = parse_json(column_ifexists("LocationDetails", dynamic(null))))
 | where TimeGenerated > ago(lookback)
-| where isnotempty(UserPrincipalName)
+| where isnotempty(UserPrincipalName) and isnotempty(IPAddress)
+| where ResultType in~ ("0", "Success")
+| extend UserPrincipalName = tolower(UserPrincipalName), SignInTime = coalesce(CreatedDateTime, TimeGenerated)
 | extend ASN = tostring(column_ifexists("AutonomousSystemNumber", ""))
 | extend DeviceId = tostring(DeviceDetail.deviceId)
 | extend IsCompliant = tolower(tostring(DeviceDetail.isCompliant))
@@ -36,15 +42,15 @@ let signIns = union isfuzzy=true
 | extend Browser = tostring(DeviceDetail.browser)
 | extend Lat = todouble(LocationDetails.geoCoordinates.latitude)
 | extend Lon = todouble(LocationDetails.geoCoordinates.longitude)
-| project TimeGenerated, UserPrincipalName, CorrelationId, IPAddress, ASN, DeviceId, IsCompliant, IsManaged, TrustType, OS, Browser, UserAgent, Lat, Lon;
+| project TimeGenerated, SignInTime, UserPrincipalName, CorrelationId, IPAddress, ASN, DeviceId, IsCompliant, IsManaged, TrustType, OS, Browser, UserAgent, Lat, Lon;
 signIns
-| order by UserPrincipalName asc, TimeGenerated asc
+| order by UserPrincipalName asc, SignInTime asc, CorrelationId asc
 | serialize
-| extend PrevUser = prev(UserPrincipalName), PrevTime = prev(TimeGenerated), PrevIP = prev(IPAddress), PrevASN = prev(ASN), PrevDeviceId = prev(DeviceId), PrevCompliant = prev(IsCompliant), PrevManaged = prev(IsManaged), PrevOS = prev(OS), PrevBrowser = prev(Browser), PrevUA = prev(UserAgent), PrevLat = prev(Lat), PrevLon = prev(Lon)
+| extend PrevUser = prev(UserPrincipalName), PrevTime = prev(SignInTime), PrevCorrelationId = prev(CorrelationId), PrevIP = prev(IPAddress), PrevASN = prev(ASN), PrevDeviceId = prev(DeviceId), PrevCompliant = prev(IsCompliant), PrevManaged = prev(IsManaged), PrevOS = prev(OS), PrevBrowser = prev(Browser), PrevUA = prev(UserAgent), PrevLat = prev(Lat), PrevLon = prev(Lon)
 | where PrevUser == UserPrincipalName
 | where IPAddress != PrevIP
 | where ASN == starlinkAsn or PrevASN == starlinkAsn
-| extend HopSeconds = datetime_diff("second", TimeGenerated, PrevTime)
+| extend HopSeconds = datetime_diff("second", SignInTime, PrevTime)
 | where HopSeconds between (0 .. hopSeconds)
 | extend dLat = radians(Lat - PrevLat)
 | extend dLon = radians(Lon - PrevLon)
@@ -52,31 +58,31 @@ signIns
 | extend DistanceKm = iff(isnotnull(Lat) and isnotnull(Lon) and isnotnull(PrevLat) and isnotnull(PrevLon), 2 * 6371.0 * atan2(sqrt(hav), sqrt(1 - hav)), real(null))
 | extend SpeedKmH = iff(isnotnull(DistanceKm) and HopSeconds > 0, DistanceKm / (HopSeconds / 3600.0), real(null))
 | extend VelocityFlag = case(SpeedKmH > 1800, "Strong", SpeedKmH > velocityThresholdKmH, "Elevated", "None")
-| extend IsPivot = ASN != PrevASN
+| extend IsPivot = isnotempty(ASN) and isnotempty(PrevASN) and ASN != PrevASN
 | extend IsPureStarlink = ASN == starlinkAsn and PrevASN == starlinkAsn
 | extend DeviceChanged = coalesce(DeviceId != PrevDeviceId, true)
 | extend OSChanged = coalesce(OS != PrevOS, true)
 | extend BrowserChanged = coalesce(Browser != PrevBrowser, true)
 | extend UAChanged = coalesce(UserAgent != PrevUA, true)
-| extend Unmanaged = IsManaged != "true"
+| extend Unmanaged = IsManaged == "false"
 | extend Trusted = IsCompliant == "true" and IsManaged == "true"
 | extend TrustedPrev = PrevCompliant == "true" and PrevManaged == "true"
+| join kind=leftouter (riskBySignIn) on UserPrincipalName, CorrelationId
 | join kind=leftouter (
-    AADUserRiskEvents
-    | where TimeGenerated > ago(lookback)
-    | summarize RiskEventCount = count(), RiskEvents = make_set(RiskEventType) by UserPrincipalName, CorrelationId
-) on UserPrincipalName, CorrelationId
-| extend AlertCount = coalesce(RiskEventCount, 0)
-| extend RiskEvents = coalesce(RiskEvents, dynamic([]))
+    riskBySignIn
+    | project UserPrincipalName, PrevCorrelationId = CorrelationId, PrevRiskEventCount = RiskEventCount, PrevRiskEvents = RiskEvents
+) on UserPrincipalName, PrevCorrelationId
+| extend AlertCount = coalesce(RiskEventCount, 0) + iff(PrevCorrelationId == CorrelationId, 0, coalesce(PrevRiskEventCount, 0))
+| extend RiskEvents = set_union(coalesce(RiskEvents, dynamic([])), coalesce(PrevRiskEvents, dynamic([])))
 | extend HighRiskReplayIndicator = set_has_element(RiskEvents, "anomalousToken") or set_has_element(RiskEvents, "tokenIssuerAnomaly")
-| extend StarlinkRiskCorrelated = set_has_element(RiskEvents, "unlikelyTravel") or set_has_element(RiskEvents, "impossibleTravel") or HighRiskReplayIndicator
+| extend StarlinkRiskCorrelated = set_has_element(RiskEvents, "unlikelyTravel") or set_has_element(RiskEvents, "mcasImpossibleTravel") or set_has_element(RiskEvents, "impossibleTravel") or HighRiskReplayIndicator
 | extend TriageVerdict = case(
     (IsPivot and (isempty(DeviceId) or Unmanaged)) or ((DeviceChanged or OSChanged or UAChanged) and Unmanaged), "HIGH_SUSPICION",
-    isempty(DeviceId) or isempty(OS) or isempty(PrevDeviceId) or isempty(ASN) or isempty(PrevASN), "INVESTIGATE",
-    IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev and not(HighRiskReplayIndicator), "LIKELY_BENIGN",
-    IsPivot and not(DeviceChanged) and not(OSChanged) and not(HighRiskReplayIndicator), "LOW_SUSPICION",
+    isempty(DeviceId) or isempty(OS) or isempty(PrevDeviceId) or isempty(ASN) or isempty(PrevASN) or isempty(CorrelationId) or isempty(PrevCorrelationId), "INVESTIGATE",
+    IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev and AlertCount == 0, "LIKELY_BENIGN",
+    IsPivot and not(DeviceChanged) and not(OSChanged) and Trusted and TrustedPrev and AlertCount == 0, "LOW_SUSPICION",
     "INVESTIGATE")
 | extend Escalate = TriageVerdict == "HIGH_SUSPICION" and AlertCount > 0
 | extend Evidence = strcat("ASN ", PrevASN, " -> ", ASN, " | IP ", PrevIP, " -> ", IPAddress, " | DeviceChanged=", tostring(DeviceChanged), " | OSChanged=", tostring(OSChanged), " | Speed=", tostring(round(SpeedKmH, 0)), " km/h | RiskEvents=", tostring(RiskEvents))
-| project TriageVerdict, Escalate, UserPrincipalName, PrevTime, TimeGenerated, HopSeconds, PrevASN, ASN, PrevIP, IPAddress, DeviceId, IsCompliant, IsManaged, OS, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, AlertCount, StarlinkRiskCorrelated, HighRiskReplayIndicator, RiskEvents, Evidence
+| project TriageVerdict, Escalate, UserPrincipalName, PrevTime, SignInTime, TimeGenerated, HopSeconds, PrevASN, ASN, PrevIP, IPAddress, DeviceId, IsCompliant, IsManaged, OS, Browser, DistanceKm = round(DistanceKm, 0), SpeedKmH = round(SpeedKmH, 0), VelocityFlag, DeviceChanged, OSChanged, BrowserChanged, UAChanged, AlertCount, StarlinkRiskCorrelated, HighRiskReplayIndicator, RiskEvents, Evidence
 | order by TriageVerdict asc, TimeGenerated desc

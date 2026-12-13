@@ -2,7 +2,7 @@
 
 ## Why VIP geo or IP exclusions are the wrong fix
 
-Starlink (AS14593) egress moves between ground gateways within minutes. IP-based geolocation reports one user in several countries within an hour. Entra ID Protection then raises `unlikelyTravel` and `impossibleTravel`. The tempting fix is a VIP exclusion from geo or IP controls.
+Starlink (AS14593) egress can move between ground gateways within minutes. IP-based geolocation may report one user in several countries within an hour and contribute to detections such as `unlikelyTravel` and `mcasImpossibleTravel`.
 
 That fix fails for two reasons:
 
@@ -30,9 +30,9 @@ Keep the exclusion group small, named, reviewed quarterly, and covered by the sa
 | Strong auth | Phishing-resistant MFA (FIDO2 security key or Windows Hello for Business) via authentication strength | Defeats AiTM proxies that relay OTP and push prompts |
 | Sign-in risk, Medium | Step-up to phishing-resistant MFA | Adds friction without blocking legitimate Starlink hops |
 | Sign-in risk, High | Block, and route to SOC | Stops the session before it lands |
-| User risk, High | Require risk remediation through secure reset with phishing-resistant MFA, then revoke sessions | Works for passwordless users, who must not be forced into a password change |
+| User risk, High | Require risk remediation with an appropriate authentication strength | Entra revokes passwordless users' sessions and requires reauthentication. Users with passwords complete a secure password change after MFA. |
 | Session binding | Token protection where supported, and sign-in frequency for unmanaged or risky sessions | Limits the value of a stolen refresh or session token |
-| Session revocation | Continuous Access Evaluation (CAE) in strict enforcement mode where licensing and clients allow | Revokes access on critical events without waiting for token expiry |
+| Session revocation | Continuous Access Evaluation (CAE) on supported clients and resources | Reevaluates access on critical events without waiting for token expiry. Strict location enforcement is a separate CAE setting for supported IP-based policies. |
 | Egress | Global Secure Access or trusted SASE egress as the trusted network signal | Replaces IP-range trust, which Starlink breaks |
 
 ## Policy outline
@@ -43,8 +43,8 @@ Keep the exclusion group small, named, reviewed quarterly, and covered by the sa
 4. **CA-04 Phishing-resistant MFA for all users.** Staged rollout. Grant: phishing-resistant MFA authentication strength.
 5. **CA-05 Sign-in risk, Medium.** Grant: require phishing-resistant MFA (step-up). Do not block. Starlink hops can raise Medium risk legitimately.
 6. **CA-06 Sign-in risk, High.** Grant: block. Route to SOC.
-7. **CA-07 User risk, High.** Grant: require secure reset with phishing-resistant MFA, then revoke sessions.
-8. **CA-08 Sign-in frequency for unmanaged sessions.** Session control: shorter sign-in frequency when the device is not compliant.
+7. **CA-07 User risk, High.** Grant: require risk remediation and select the appropriate authentication strength. Verify passwordless reauthentication and password-based secure change in report-only and pilot testing.
+8. **CA-08 Sign-in frequency for unmanaged sessions.** Scope the shorter sign-in frequency to users and resources that explicitly permit unmanaged access. CA-02 still denies unmanaged devices in its own scope.
 9. **CA-09 Traveler group exclusion.** Excluded from IP and geographic location blocks only. CA-01 through CA-08 still apply.
 
 ## Validation before enforcement
@@ -58,6 +58,6 @@ Keep the exclusion group small, named, reviewed quarterly, and covered by the sa
 ## Constraints
 
 - Licensing: Entra ID P2 for risk-based policies and Identity Protection; Intune for compliance; Defender for Endpoint for MDE onboarding status.
-- Passwordless users cannot be forced into a password change. Remediation uses secure reset.
-- Verify token protection, strict CAE, and Global Secure Access availability in your tenant, because feature status changes.
+- Test both passwordless session revocation with reauthentication and password-based remediation. See [Microsoft risk policies](https://learn.microsoft.com/en-us/entra/id-protection/howto-identity-protection-configure-risk-policies).
+- Verify token protection, CAE client and resource support, strict location enforcement if applicable, and Global Secure Access availability. See [Microsoft CAE](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-continuous-access-evaluation).
 - Test every policy in report-only mode before enforcement.

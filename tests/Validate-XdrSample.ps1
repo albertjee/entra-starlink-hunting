@@ -1,0 +1,203 @@
+#Requires -Version 7.0
+<#
+.SYNOPSIS
+Runs the three Defender XDR hunts in Log Analytics using synthetic tables.
+.DESCRIPTION
+This checks the repository KQL logic. Live Defender XDR schema, permissions,
+data coverage, and custom detection eligibility require separate validation.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [guid] $WorkspaceId,
+    [Parameter(Mandatory)] $AzContext
+)
+
+$ErrorActionPreference = 'Stop'
+$repoRoot = Split-Path -Parent $PSScriptRoot
+
+# Use documentation-only IPv4 and IPv6 ranges and reserved example ASNs.
+$fixture = @'
+let SampleSignIns = datatable(AccountUpn:string, SessionId:string, ReportId:string,
+    AgeMinutes:int, IPAddress:string, NativeAsn:int, EntraIdDeviceId:string, IsCompliant:int, ErrorCode:int)
+[
+    "trusted-v4", "v4", "v4-before", 21, "192.0.2.1", int(null), "trusted", 1, 0,
+    "trusted-v4", "v4", "v4-after", 20, "192.0.2.2", int(null), "trusted", 1, 0,
+    "trusted-v6", "v6", "v6-before", 21, "2001:db8:1459::1", int(null), "trusted", 1, 0,
+    "trusted-v6", "v6", "v6-after", 20, "2001:db8:1459::2", int(null), "trusted", 1, 0,
+    "pivot", "pivot", "pivot-before", 21, "192.0.2.11", int(null), "trusted", 1, 0,
+    "pivot", "pivot", "pivot-after", 20, "198.51.100.11", int(null), "trusted", 1, 0,
+    "escalated", "escalated", "escalated-before", 21, "198.51.100.13", int(null), "trusted", 1, 0,
+    "escalated", "escalated", "escalated-after", 20, "192.0.2.13", int(null), "untrusted", 0, 0,
+    "native-starlink", "native", "native-before", 21, "198.51.100.21", 14593, "trusted", 1, 0,
+    "native-starlink", "native", "native-after", 20, "198.51.100.22", 14593, "trusted", 1, 0,
+    "native-other", "other", "native-other", 20, "192.0.2.50", 64496, "trusted", 1, 0,
+    "unknown-network", "unknown", "unknown-before", 21, "192.0.2.12", int(null), "trusted", 1, 0,
+    "unknown-network", "unknown", "unknown-after", 20, "unclassified", int(null), "trusted", 1, 0,
+    "blocked", "blocked", "blocked-before", 21, "198.51.100.40", int(null), "trusted", 1, 0,
+    "blocked", "blocked", "blocked-after", 20, "192.0.2.40", int(null), "trusted", 1, 53003,
+    "separate-a", "shared-session", "shared-a", 21, "192.0.2.31", int(null), "trusted", 1, 0,
+    "separate-b", "shared-session", "shared-b", 20, "192.0.2.32", int(null), "trusted", 1, 0,
+    "impacted", "impacted", "impacted-signin", 20, "192.0.2.60", int(null), "untrusted", 0, 0,
+    "temporal", "temporal", "temporal-signin", 20, "192.0.2.61", int(null), "untrusted", 0, 0,
+    "unknown-device", "missing", "unknown-device-signin", 20, "192.0.2.62", int(null), "missing", 1, 0,
+    "travel", "travel", "travel-signin", 20, "192.0.2.63", int(null), "trusted", 1, 0,
+    "replay", "replay", "replay-signin", 20, "192.0.2.64", int(null), "trusted", 1, 0,
+    "outside", "outside", "outside-signin", 20, "192.0.2.65", int(null), "trusted", 1, 0
+]
+| extend Timestamp = ago(AgeMinutes * 1m), IsManaged = iff(ReportId == "escalated-after", 0, 1), DeviceTrustType = "AzureAd",
+         OSPlatform = "Windows11", Browser = "Edge", Application = "Example application"
+| project-away AgeMinutes;
+let FixtureSignInsWithAsn = SampleSignIns | project-rename NetworkAutonomousSystemNumber = NativeAsn;
+let FixtureSignIns = SampleSignIns | project-away NativeAsn;
+let FixtureDevices = datatable(AadDeviceId:string, DeviceId:string)
+[
+    "trusted", "mde-trusted",
+    "untrusted", "mde-untrusted"
+]
+| extend Timestamp = ago(1h), DeviceName = strcat(DeviceId, ".example"),
+         OnboardingStatus = "Onboarded", OSPlatform = "Windows11", OSVersion = "1.0",
+         ClientVersion = "1.0", JoinType = "Azure AD joined";
+let FixtureAlertEvidence = datatable(AlertId:string, AccountUpn:string, DeviceId:string, EvidenceRole:string, AgeMinutes:int)
+[
+    "alert-impacted", "IMPacted", "mde-untrusted", "Impacted", 19,
+    "alert-account-only", "escalated", "", "Impacted", 19,
+    "alert-temporal", "temporal", "", "Impacted", 19,
+    "alert-temporal", "temporal", "mde-untrusted", "Related", 19,
+    "alert-temporal", "", "mde-untrusted", "Impacted", 19,
+    "alert-unknown", "unknown-device", "", "Impacted", 19,
+    "alert-travel", "travel", "mde-trusted", "Impacted", 19,
+    "alert-replay", "replay", "mde-trusted", "Impacted", 19,
+    "alert-outside", "outside", "mde-trusted", "Impacted", 240,
+    "alert-blocked", "blocked", "mde-trusted", "Impacted", 19
+]
+| extend Timestamp = ago(AgeMinutes * 1m)
+| project-away AgeMinutes;
+let FixtureAlertInfo = datatable(AlertId:string, Title:string, Severity:string)
+[
+    "alert-impacted", "Example alert", "Medium",
+    "alert-temporal", "Example alert", "Medium",
+    "alert-unknown", "Example alert", "Medium",
+    "alert-travel", "Atypical travel", "Medium",
+    "alert-replay", "AiTM example alert", "Medium",
+    "alert-outside", "Example alert", "Medium",
+    "alert-blocked", "Example alert", "Medium"
+]
+| extend Timestamp = ago(19m), Category = "Example", ServiceSource = "Fixture";
+'@
+
+$benign = 'LIKELY_BENIGN'
+$low = 'LOW_SUSPICION'
+$high = 'HIGH_SUSPICION'
+$investigate = 'INVESTIGATE'
+
+$checks = @(
+    @{
+        File = 'starlink-device-posture-hunt.kql'
+        Key = 'ReportId'
+        SignInTable = 'FixtureSignInsWithAsn'
+        Projection = '| project ReportId, TriageVerdict, Escalate'
+        Expected = [ordered]@{
+            'v4-before' = @($benign, $false)
+            'v4-after' = @($benign, $false)
+            'v6-before' = @($benign, $false)
+            'v6-after' = @($benign, $false)
+            'pivot-before' = @($low, $false)
+            'escalated-after' = @($high, $true)
+            'native-before' = @($benign, $false)
+            'native-after' = @($benign, $false)
+            'unknown-before' = @($investigate, $false)
+            'shared-a' = @($benign, $false)
+            'shared-b' = @($benign, $false)
+            'impacted-signin' = @($investigate, $false)
+            'temporal-signin' = @($investigate, $false)
+            'unknown-device-signin' = @($investigate, $false)
+            'travel-signin' = @($investigate, $false)
+            'replay-signin' = @($investigate, $false)
+            'outside-signin' = @($investigate, $false)
+        }
+    }
+    @{
+        File = 'same-session-ip-hop-xdr.kql'
+        Key = 'ReportId'
+        SignInTable = 'FixtureSignInsWithAsn'
+        Projection = '| project ReportId, TriageVerdict, Escalate'
+        Expected = [ordered]@{
+            'v4-after' = @($benign, $false)
+            'v6-after' = @($benign, $false)
+            'pivot-after' = @($low, $false)
+            'escalated-after' = @($high, $true)
+            'native-after' = @($benign, $false)
+            'unknown-after' = @($investigate, $false)
+        }
+    }
+    @{
+        File = 'starlink-alert-correlation.kql'
+        Key = 'AlertId'
+        SignInTable = 'FixtureSignIns'
+        Projection = '| project AlertId, TriageVerdict, Escalate, IncidentId, UnknownPostureInWindow, UntrustedImpactedSignIns'
+        Expected = [ordered]@{
+            'alert-impacted' = @($high, $true, 0, 1)
+            'alert-temporal' = @($high, $false, 0, 0)
+            'alert-unknown' = @($investigate, $false, 1, 0)
+            'alert-travel' = @($benign, $false, 0, 0)
+            'alert-replay' = @($investigate, $false, 0, 0)
+        }
+    }
+)
+
+$failures = 0
+foreach ($check in $checks) {
+    try {
+        $hunt = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "queries/defender-xdr/$($check.File)")
+        # Swap table names and configure reserved prefixes in memory.
+        $hunt = $hunt -creplace '\bEntraIdSignInEvents\b', $check.SignInTable -creplace
+            '\bDeviceInfo\b', 'FixtureDevices' -creplace '\bAlertEvidence\b', 'FixtureAlertEvidence' -creplace
+            '\bAlertInfo\b', 'FixtureAlertInfo' -creplace
+            '(?m)^let starlinkIPv4Ranges = .*?;', 'let starlinkIPv4Ranges = dynamic(["192.0.2.0/24"]);' -creplace
+            '(?m)^let starlinkIPv6Ranges = .*?;', 'let starlinkIPv6Ranges = dynamic(["2001:db8:1459::/48"]);'
+        $query = $fixture, $hunt, $check.Projection -join "`n"
+        $result = Invoke-AzOperationalInsightsQuery -WorkspaceId $WorkspaceId -Query $query -DefaultProfile $AzContext
+        if ($result.Error) {
+            throw "Log Analytics returned an incomplete result. $($result.Error)"
+        }
+        $rows = @($result.Results)
+    }
+    catch {
+        $failures++
+        [pscustomobject]@{ Query = $check.File; Case = 'Execution'; Status = 'FAIL'; Detail = $_.Exception.Message }
+        continue
+    }
+
+    foreach ($name in $check.Expected.Keys) {
+        $expected = $check.Expected[$name]
+        $caseRows = @($rows | Where-Object -Property $check.Key -EQ $name)
+        $passed = $false
+        $detail = "Expected 1 row, got $($caseRows.Count)."
+        if ($caseRows.Count -eq 1) {
+            $row = $caseRows[0]
+            $passed = $row.TriageVerdict -eq $expected[0] -and ([string]$row.Escalate) -eq ([string]$expected[1])
+            $detail = "Verdict=$($row.TriageVerdict), Escalate=$($row.Escalate)"
+            if ($check.Key -eq 'AlertId') {
+                $passed = $passed -and [string]::IsNullOrEmpty($row.IncidentId) -and
+                    ([string]$row.UnknownPostureInWindow) -eq ([string]$expected[2]) -and
+                    ([string]$row.UntrustedImpactedSignIns) -eq ([string]$expected[3])
+                $detail += ", Unknown posture=$($row.UnknownPostureInWindow), Impacted matches=$($row.UntrustedImpactedSignIns), IncidentId=$($row.IncidentId)"
+            }
+        }
+        if (-not $passed) { $failures++ }
+        [pscustomobject]@{ Query = $check.File; Case = $name; Status = ('FAIL', 'PASS')[[int]$passed]; Detail = $detail }
+    }
+
+    $unexpected = @($rows | Where-Object { $_.($check.Key) -notin $check.Expected.Keys })
+    if ($unexpected.Count) {
+        $failures++
+        [pscustomobject]@{
+            Query = $check.File; Case = 'Unexpected results'; Status = 'FAIL'
+            Detail = $unexpected.($check.Key) -join ', '
+        }
+    }
+}
+
+if ($failures) {
+    throw "$failures XDR synthetic checks failed. Review the results above."
+}

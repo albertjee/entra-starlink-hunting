@@ -34,28 +34,55 @@ let suspiciousHops = union isfuzzy=true
     (AADNonInteractiveUserSignInLogs
         | extend DeviceDetail = parse_json(column_ifexists("DeviceDetail", dynamic(null))))
 | where TimeGenerated > ago(lookback)
-| where isnotempty(UserPrincipalName)
+| where isnotempty(UserPrincipalName) and isnotempty(IPAddress)
+| where ResultType in~ ("0", "Success")
+| extend UserPrincipalName = tolower(UserPrincipalName), UserId = tolower(UserId)
+| extend UserKey = coalesce(UserId, UserPrincipalName), SignInTime = coalesce(CreatedDateTime, TimeGenerated)
 | extend ASN = tostring(column_ifexists("AutonomousSystemNumber", ""))
 | extend IsManaged = tolower(tostring(DeviceDetail.isManaged))
-| project TimeGenerated, UserPrincipalName, IPAddress, ASN, IsManaged
-| order by UserPrincipalName asc, TimeGenerated asc
+| project SignInTime, UserPrincipalName, UserId, UserKey, IPAddress, ASN, IsManaged
+| order by UserKey asc, SignInTime asc
 | serialize
-| extend PrevUser = prev(UserPrincipalName), PrevTime = prev(TimeGenerated), PrevIP = prev(IPAddress), PrevASN = prev(ASN)
-| where PrevUser == UserPrincipalName and IPAddress != PrevIP
-| extend HopSeconds = datetime_diff("second", TimeGenerated, PrevTime)
+| extend PrevUserKey = prev(UserKey), PrevTime = prev(SignInTime), PrevIP = prev(IPAddress), PrevASN = prev(ASN)
+| where PrevUserKey == UserKey and IPAddress != PrevIP
+| extend HopSeconds = datetime_diff("second", SignInTime, PrevTime)
 | where HopSeconds between (0 .. hopSeconds)
-| extend MultiAsnHop = ASN != PrevASN and (ASN == starlinkAsn or PrevASN == starlinkAsn)
-| extend UnmanagedHop = IsManaged != "true"
+| extend MultiAsnHop = isnotempty(ASN) and isnotempty(PrevASN) and ASN != PrevASN and (ASN == starlinkAsn or PrevASN == starlinkAsn)
+| extend UnmanagedHop = IsManaged == "false"
 | where MultiAsnHop or UnmanagedHop
-| project UserPrincipalName, HopTime = TimeGenerated, HopFrom = PrevASN, HopTo = ASN, HopReason = case(MultiAsnHop and UnmanagedHop, "MultiAsn+Unmanaged", MultiAsnHop, "MultiAsn", "Unmanaged");
+| project UserPrincipalName, UserId, HopTime = SignInTime, HopFrom = PrevASN, HopTo = ASN, HopReason = case(MultiAsnHop and UnmanagedHop, "MultiAsn+Unmanaged", MultiAsnHop, "MultiAsn", "Unmanaged");
 let persistenceEvents = AuditLogs
 | where TimeGenerated > ago(lookback)
-| where OperationName in (persistenceOps)
-| extend Actor = tostring(InitiatedBy.user.userPrincipalName)
-| project AuditTime = TimeGenerated, OperationName, Actor, Result, CorrelationId;
+| where OperationName in (persistenceOps) and isnotempty(Id)
+| summarize arg_max(TimeGenerated, *) by Id
+| where Result =~ "success"
+| project AuditTime = coalesce(ActivityDateTime, TimeGenerated), AuditId = Id, OperationName, Result,
+          CorrelationId, InitiatedBy, TargetResources;
+let auditUsers = union
+    (persistenceEvents
+     | extend Relationship = "Actor",
+              AuditUserId = tolower(tostring(InitiatedBy.user.id)),
+              AuditUpn = tolower(tostring(InitiatedBy.user.userPrincipalName))),
+    (persistenceEvents
+     | mv-expand Target = TargetResources
+     | where tostring(Target.type) =~ "User"
+     | extend Relationship = "Target",
+              AuditUserId = tolower(tostring(Target.id)),
+              AuditUpn = tolower(tostring(Target.userPrincipalName)))
+| project AuditTime, AuditId, OperationName, Result, CorrelationId, Relationship, AuditUserId, AuditUpn
+| mv-expand MatchKey = pack_array(AuditUserId, AuditUpn) to typeof(string)
+| where isnotempty(MatchKey);
 suspiciousHops
-| join kind=inner (persistenceEvents) on $left.UserPrincipalName == $right.Actor
+| mv-expand MatchKey = pack_array(UserId, UserPrincipalName) to typeof(string)
+| where isnotempty(MatchKey)
+| join kind=inner (auditUsers) on MatchKey
+| where isempty(UserId) or isempty(AuditUserId) or UserId == AuditUserId
 | where AuditTime between (HopTime .. (HopTime + persistenceWindow))
-| summarize Operations = make_set(OperationName), OperationCount = count(), FirstAuditTime = min(AuditTime), LastAuditTime = max(AuditTime) by UserPrincipalName, HopTime, HopFrom, HopTo, HopReason
+| summarize Relationships = make_set(Relationship) by UserPrincipalName, UserId, HopTime, HopFrom, HopTo, HopReason,
+    AuditId, AuditTime, OperationName, Result, CorrelationId
+| summarize Operations = make_set(OperationName), OperationCount = count(), FirstAuditTime = min(AuditTime), LastAuditTime = max(AuditTime),
+    AuditEvidence = make_list(bag_pack("Id", AuditId, "Time", AuditTime, "Operation", OperationName, "Result", Result,
+                                      "CorrelationId", CorrelationId, "Relationships", Relationships), 100)
+    by UserPrincipalName, UserId, HopTime, HopFrom, HopTo, HopReason
 | extend PersistenceFinding = "POST_HOP_PERSISTENCE_OBSERVED"
 | order by HopTime desc
