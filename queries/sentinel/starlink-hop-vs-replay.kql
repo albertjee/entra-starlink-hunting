@@ -77,7 +77,7 @@ signIns
 | extend IsPivot = isnotempty(ASN) and isnotempty(PrevASN) and ASN != PrevASN
 | extend IsPureStarlink = ASN == starlinkAsn and PrevASN == starlinkAsn
 | extend DeviceChanged = coalesce(DeviceId != PrevDeviceId, true)
-| extend OSChanged = coalesce(OS != PrevOS, true)
+| extend OSChanged = isnotempty(OS) and isnotempty(PrevOS) and OS != PrevOS
 | extend BrowserChanged = coalesce(Browser != PrevBrowser, true)
 | extend UAChanged = coalesce(UserAgent != PrevUA, true)
 | extend Unmanaged = IsManaged == "false"
@@ -95,7 +95,7 @@ signIns
 | extend StarlinkRiskCorrelated = set_has_element(RiskEvents, "unlikelyTravel") or set_has_element(RiskEvents, "mcasImpossibleTravel") or set_has_element(RiskEvents, "impossibleTravel") or HighRiskReplayIndicator
 | extend TriageVerdict = case(
     (IsPivot and (isempty(DeviceId) or Unmanaged)) or ((DeviceChanged or OSChanged or UAChanged) and Unmanaged), "HIGH_SUSPICION",
-    HasNearbyUnlinkedRisk or isempty(DeviceId) or isempty(OS) or isempty(PrevDeviceId) or isempty(ASN) or isempty(PrevASN) or isempty(CorrelationId) or isempty(PrevCorrelationId), "INVESTIGATE",
+    HasNearbyUnlinkedRisk or isempty(DeviceId) or isempty(OS) or isempty(PrevOS) or isempty(PrevDeviceId) or isempty(ASN) or isempty(PrevASN) or isempty(CorrelationId) or isempty(PrevCorrelationId), "INVESTIGATE",
     IsPureStarlink and not(DeviceChanged) and not(OSChanged or BrowserChanged) and Trusted and TrustedPrev and AlertCount == 0, "LIKELY_BENIGN",
     IsPivot and not(DeviceChanged) and not(OSChanged) and Trusted and TrustedPrev and AlertCount == 0, "LOW_SUSPICION",
     "INVESTIGATE")

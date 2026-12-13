@@ -16,8 +16,8 @@ Start with the platform your SOC uses for sign-in investigations. Detection engi
 
 | Validation | Evidence available |
 | --- | --- |
-| Sentinel | One Log Analytics workspace passed 38 schema checks and all 30 synthetic checks. Two live hunts and the persistence audit ran and returned zero matches. |
-| Defender XDR synthetic | All 42 cases passed in Log Analytics, including stale alerts, wrong-device evidence, and missing prior OS. |
+| Sentinel | One Log Analytics workspace passed 38 schema checks and all 32 synthetic checks, including missing prior OS. The last recorded live query counts were zero for both hunts and the persistence audit. |
+| Defender XDR synthetic | All 44 cases passed in Log Analytics, including direct wrong-device and stale alert checks for the alert-correlation hunt. |
 | Defender XDR live | Native schema, telemetry coverage, and custom detection eligibility await validation in a Defender tenant. Starlink classification requires native ASN data or maintained AS14593 prefixes. |
 
 1. **Run the static checks.** Open PowerShell 7 at the repository root.
@@ -38,11 +38,11 @@ Start with the platform your SOC uses for sign-in investigations. Detection engi
      -WorkspaceName $workspaceName
    ```
 
-   Check that all required schema fields report `OK`, all three live queries complete, and the expanded synthetic suite reports 30 `PASS` rows. The live queries can complete with zero matches.
+   Check that all required schema fields report `OK`, all three live queries complete, and the expanded synthetic suite reports 32 `PASS` rows. The live queries can complete with zero matches.
 
 3. **Validate Defender XDR.** If you have Advanced Hunting access, run both XDR preflight blocks before running the three hunts. Check network coverage against known Starlink activity. Follow the [live preflight instructions](#live-getschema-preflight).
 
-   If Defender XDR is unavailable, use the same Log Analytics workspace to run the expanded synthetic XDR suite. Expect 42 `PASS` rows. Live Defender validation still requires a Defender tenant.
+   If Defender XDR is unavailable, use the same Log Analytics workspace to run the expanded synthetic XDR suite. Expect 44 `PASS` rows. Live Defender validation still requires a Defender tenant.
 
    ```powershell
    $context = Get-AzContext

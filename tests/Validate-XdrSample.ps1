@@ -98,13 +98,15 @@ let FixtureAlertInfo = datatable(AlertId:string, Title:string, Severity:string)
     "alert-temporal", "Example alert", "Medium",
     "alert-later-match", "Example alert", "Medium",
     "alert-stale-device", "Example alert", "Medium",
+    "alert-wrong-device", "Example alert", "Medium",
+    "alert-old-device", "Example alert", "Medium",
     "alert-unknown", "Example alert", "Medium",
     "alert-travel", "Atypical travel", "Medium",
     "alert-replay", "AiTM example alert", "Medium",
     "alert-outside", "Example alert", "Medium",
     "alert-blocked", "Example alert", "Medium"
 ]
-| extend Timestamp = ago(19m), Category = "Example", ServiceSource = "Fixture";
+| extend Timestamp = iff(AlertId == "alert-old-device", ago(10d), ago(19m)), Category = "Example", ServiceSource = "Fixture";
 '@
 
 $benign = 'LIKELY_BENIGN'
@@ -174,6 +176,8 @@ $checks = @(
             'alert-temporal' = @($high, $false, 0, 0)
             'alert-later-match' = @($high, $true, 0, 1)
             'alert-stale-device' = @($high, $false, 0, 0)
+            'alert-wrong-device' = @($high, $false, 0, 0)
+            'alert-old-device' = $null
             'alert-unknown' = @($investigate, $false, 1, 0)
             'alert-travel' = @($benign, $false, 0, 0)
             'alert-replay' = @($investigate, $false, 0, 0)
@@ -207,9 +211,10 @@ foreach ($check in $checks) {
     foreach ($name in $check.Expected.Keys) {
         $expected = $check.Expected[$name]
         $caseRows = @($rows | Where-Object -Property $check.Key -EQ $name)
-        $passed = $false
-        $detail = "Expected 1 row, got $($caseRows.Count)."
-        if ($caseRows.Count -eq 1) {
+        $expectedRows = [int]($null -ne $expected)
+        $passed = $caseRows.Count -eq $expectedRows
+        $detail = "Expected $expectedRows row(s), got $($caseRows.Count)."
+        if ($passed -and $expectedRows -eq 1) {
             $row = $caseRows[0]
             $passed = $row.TriageVerdict -eq $expected[0] -and ([string]$row.Escalate) -eq ([string]$expected[1])
             $detail = "Verdict=$($row.TriageVerdict), Escalate=$($row.Escalate)"

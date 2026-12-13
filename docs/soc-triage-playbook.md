@@ -37,7 +37,7 @@ flowchart TD
 ## Field meanings
 
 - **`Escalate`.** For `HIGH_SUSPICION`, Sentinel requires a risk event linked by correlation ID. Defender XDR requires alert evidence that matches the account and impacted device within the configured time window. Nearby risk without a correlation ID and account-only alerts provide investigation context.
-- **`AlertCount`.** Defender XDR counts distinct account alerts in the lookback window. Sentinel counts Entra risk events correlated to either sign-in. A counted event disqualifies `LIKELY_BENIGN` in these hunts.
+- **`AlertCount`.** The Defender XDR sign-in hunts count distinct account alerts within two hours before or after the sign-in by default. Sentinel counts Entra risk events correlated to either sign-in. A counted event disqualifies `LIKELY_BENIGN` in these hunts.
 - **`HighRiskReplayIndicator` (Sentinel).** Flags `anomalousToken` or `tokenIssuerAnomaly`. Either event disqualifies `LIKELY_BENIGN`.
 - `PivotNearby` (XDR posture hunt) contributes to the verdict. `StarlinkRiskCorrelated` (Sentinel hop) summarizes travel and replay evidence.
 

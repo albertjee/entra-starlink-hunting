@@ -9,8 +9,8 @@ Updated December 13, 2026.
 - **Git state:** `main` is at `21e259a`, three commits ahead of the local `origin/main` reference at `1d05bd4`. The sample test and handoff updates are uncommitted.
 - **Local CI checks:** Run `pwsh -NoProfile -File ./tests/Validate-KqlPack.ps1` for the pack checks and `pwsh -NoProfile -File ./tests/Test-EntraSetupSafety.ps1` for mocked setup write checks.
 - **Live Sentinel validation (2026-12-13, after review fixes):** All 38 schema checks passed in one Log Analytics test workspace. Both Sentinel hunts and the persistence audit executed and returned zero matches.
-- **Synthetic Sentinel validation:** All 30 checks passed in Log Analytics, including unlinked risk and interleaved sign-ins.
-- **Defender XDR synthetic validation:** All 42 checks passed in Log Analytics via `ValidateXdrSamples`, including stale alerts, wrong-device evidence, and missing prior OS. Live Defender schema, telemetry coverage, and custom detection eligibility remain pending.
+- **Synthetic Sentinel validation:** All 32 checks passed in Log Analytics, including missing prior OS, unlinked risk, and interleaved sign-ins.
+- **Defender XDR synthetic validation:** All 44 checks passed in Log Analytics via `ValidateXdrSamples`, including direct wrong-device and stale alert checks for the alert-correlation hunt. Live Defender schema, telemetry coverage, and custom detection eligibility remain pending.
 
 ## Resume with Defender XDR
 
@@ -42,8 +42,8 @@ queries/remediation/            post-hop-persistence-audit.kql
 docs/                           conditional-access-blueprint.md, soc-triage-playbook.md, HANDOFF.md
 Setup-EntraLogAnalytics.ps1     workspace setup, schema checks, live counts, synthetic validation
 tests/Validate-KqlPack.ps1      static checks
-tests/Validate-SentinelSample.ps1  11 synthetic cases per Sentinel hunt and one audit check
-tests/Validate-XdrSample.ps1     42 synthetic checks across the three Defender XDR hunts
+tests/Validate-SentinelSample.ps1  15 synthetic cases per Sentinel hunt and two audit checks
+tests/Validate-XdrSample.ps1     44 synthetic checks across the three Defender XDR hunts
 .github/workflows/validate.yml  CI runs the validator on push and PR
 ```
 
@@ -82,7 +82,7 @@ Keep launchers that pin Albert's tenant, subscription, or workspace in the Git-i
 | --- | --- |
 | `Preflight` | All required fields `OK`, including sign-in outcomes and AuditLogs fields |
 | `ValidateQueries` | Two hunts and one persistence audit executed. The original run returned zero matches. |
-| `ValidateSamples` | 30 `PASS` rows across two Sentinel hunts and two persistence audit checks |
+| `ValidateSamples` | 32 `PASS` rows across two Sentinel hunts and two persistence audit checks |
 
 For a fresh setup, `Apply` configures tenant-wide interactive, non-interactive, audit, and user risk log export. The first setup hit HTTP 409 until Albert registered `Microsoft.Insights` on the Azure subscription. Once it showed `Registered`, rerunning `Apply` succeeded. Azure context is established in Albert's PowerShell session.
 

@@ -47,7 +47,9 @@ let FixtureSignIns = datatable(Interactive:bool, UserPrincipalName:string,
     false, "unlinked-stale", "stale-new", "stale", "198.51.100.13", "14593", "device-o", true, 0.0,
     true,  "interleaved", "interleaved-first", "primary", "192.0.2.14", "14593", "device-p", true, 0.0,
     false, "interleaved", "interleaved-middle", "other", "192.0.2.14", "14593", "device-p", true, 0.0,
-    false, "interleaved", "interleaved-last", "primary", "198.51.100.14", "14593", "device-p", true, 0.0
+    false, "interleaved", "interleaved-last", "primary", "198.51.100.14", "14593", "device-p", true, 0.0,
+    true,  "missing-prior-os", "no-os-first", "no-os", "192.0.2.15", "14593", "device-q", false, 0.0,
+    false, "missing-prior-os", "no-os-last", "no-os", "198.51.100.15", "14593", "device-q", false, 0.0
 ]
 // Sign-in ingestion is later than the audit activity. Compare actual activity times.
 | extend CreatedDateTime = case(CorrelationId == "interleaved-first", ago(12m),
@@ -55,7 +57,7 @@ let FixtureSignIns = datatable(Interactive:bool, UserPrincipalName:string,
          AppId = "sample-app", UserAgent = "sample-browser", UserId = strcat("subject-", UserPrincipalName)
 | extend ResultType = case(Interactive, "0", UserPrincipalName == "blocked-attempt", "Failure", "Success")
 | extend DeviceDetail = bag_pack("deviceId", DeviceId, "isManaged", Managed, "isCompliant", Managed,
-                                 "operatingSystem", "Windows", "browser", "Edge"),
+                                 "operatingSystem", iff(CorrelationId == "no-os-first", "", "Windows"), "browser", "Edge"),
          LocationDetails = bag_pack("geoCoordinates", bag_pack("latitude", Latitude, "longitude", 0.0))
 | project-away DeviceId, Managed, Latitude;
 let FixtureInteractive = FixtureSignIns | where Interactive | project-away Interactive;
@@ -105,6 +107,7 @@ $expected = [ordered]@{
     'unlinked-nearby' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0; Replay = $false; Unlinked = $true }
     'unlinked-stale' = @{ Verdict = 'LIKELY_BENIGN'; Escalate = $false; AlertCount = 0; Replay = $false; Unlinked = $false }
     'interleaved' = @{ Verdict = 'LIKELY_BENIGN'; Escalate = $false; AlertCount = 0; CheckPair = $true }
+    'missing-prior-os' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0; OSChanged = $false }
 }
 $queryNames = @('starlink-hop-vs-replay.kql', 'same-session-ip-hop-sentinel.kql')
 $failures = 0
@@ -116,7 +119,7 @@ foreach ($queryName in $queryNames) {
         $hunt = $hunt -creplace '\bSigninLogs\b', 'FixtureInteractive' -creplace
             '\bAADNonInteractiveUserSignInLogs\b', 'FixtureNonInteractive' -creplace
             '\bAADUserRiskEvents\b', 'FixtureRiskEvents'
-        $query = $fixture, $hunt, '| project UserPrincipalName, TriageVerdict, Escalate, AlertCount, VelocityFlag, HighRiskReplayIndicator, HasNearbyUnlinkedRisk, HopSeconds' -join "`n"
+        $query = $fixture, $hunt, '| project UserPrincipalName, TriageVerdict, Escalate, AlertCount, VelocityFlag, HighRiskReplayIndicator, HasNearbyUnlinkedRisk, HopSeconds, OSChanged' -join "`n"
         $result = Invoke-AzOperationalInsightsQuery -WorkspaceId $WorkspaceId -Query $query -DefaultProfile $AzContext
         if ($result.Error) {
             throw "Log Analytics returned an incomplete result. $($result.Error)"
@@ -142,7 +145,8 @@ foreach ($queryName in $queryNames) {
                 ([string]$row.AlertCount) -eq ([string]$case.AlertCount) -and
                 (-not $case.Velocity -or $row.VelocityFlag -eq $case.Velocity) -and
                 (-not $case.ContainsKey('Replay') -or ([string]$row.HighRiskReplayIndicator) -eq ([string]$case.Replay)) -and
-                (-not $case.ContainsKey('Unlinked') -or ([string]$row.HasNearbyUnlinkedRisk) -eq ([string]$case.Unlinked))
+                (-not $case.ContainsKey('Unlinked') -or ([string]$row.HasNearbyUnlinkedRisk) -eq ([string]$case.Unlinked)) -and
+                (-not $case.ContainsKey('OSChanged') -or ([string]$row.OSChanged) -eq ([string]$case.OSChanged))
             if ($case.CheckPair) {
                 $expectedHopSeconds = if ($queryName -eq 'same-session-ip-hop-sentinel.kql') { 120 } else { 60 }
                 $passed = $passed -and $row.HopSeconds -eq $expectedHopSeconds
