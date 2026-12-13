@@ -16,11 +16,16 @@ let lookback = 14d;
 let velocityThresholdKmH = 900.0;
 let idleGapSeconds = 1800;
 let starlinkAsn = "14593";
-let signIns = union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
+// Normalize the JSON columns before union so their source types cannot split them.
+let signIns = union isfuzzy=true
+    (SigninLogs
+        | extend DeviceDetail = parse_json(column_ifexists("DeviceDetail", dynamic(null))),
+                 LocationDetails = parse_json(column_ifexists("LocationDetails", dynamic(null)))),
+    (AADNonInteractiveUserSignInLogs
+        | extend DeviceDetail = parse_json(column_ifexists("DeviceDetail", dynamic(null))),
+                 LocationDetails = parse_json(column_ifexists("LocationDetails", dynamic(null))))
 | where TimeGenerated > ago(lookback)
 | where isnotempty(UserPrincipalName)
-| extend DeviceDetail = column_ifexists("DeviceDetail", dynamic(null))
-| extend LocationDetails = column_ifexists("LocationDetails", dynamic(null))
 | extend ASN = tostring(column_ifexists("AutonomousSystemNumber", ""))
 | extend DeviceId = tostring(DeviceDetail.deviceId)
 | extend IsCompliant = tolower(tostring(DeviceDetail.isCompliant))

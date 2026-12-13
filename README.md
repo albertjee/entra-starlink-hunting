@@ -103,18 +103,20 @@ Deploy Sentinel queries as scheduled analytics rules. Deploy XDR queries as cust
 
 ## Live getschema preflight
 
-Repository scripts cannot check these. Run them in your tenant.
+Run these checks in each target workspace. For Log Analytics, [Setup-EntraLogAnalytics.ps1](Setup-EntraLogAnalytics.ps1) supports `-Mode Preflight` for the schema check and `-Mode ValidateQueries` to run the two Sentinel hunts and persistence audit and report match counts.
 
 1. **Sentinel:** open the workspace's Logs blade and paste `queries/preflight/verify-sentinel-schema.kql`. Run it.
 2. **Defender XDR:** open Advanced Hunting and paste `queries/preflight/verify-xdr-schema.kql`. Run block 1 first. Then run block 2 as its own query.
 3. Read the `Status` column:
-   - `OK`: the column exists with the expected type.
+   - `OK`: the column exists with a type the query supports.
    - `MISSING`: a required column is absent. The detection is blind for that signal. Fix the data connector or diagnostic settings before deploying.
    - `OPTIONAL_MISSING`: the query falls back through `column_ifexists`. Note it and move on.
    - `TYPE_MISMATCH`: review. Queries use `tostring()`, `todouble()`, or `toint()` guards, so most mismatches are safe. Confirm the guard applies.
 4. For XDR block 2, check that `LatitudeNonNull` and `LongitudeNonNull` are not zero before trusting velocity. Zero means velocity is `None` by design, not a bug.
 
 **Migration note:** Microsoft is moving Entra sign-in data to `EntraIdSignInEvents`. The XDR preflight covers `AADSignInEventsBeta` only. If your tenant has both tables, run the same check against `EntraIdSignInEvents` and keep sources consistent.
+
+In one test Log Analytics workspace, all 24 schema checks passed. Both Sentinel hunts and the persistence audit ran successfully and returned zero matches. Validation against known matching events and live Defender XDR validation are pending.
 
 ## Required log tables and licensing
 
