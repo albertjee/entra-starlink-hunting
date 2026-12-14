@@ -224,7 +224,7 @@ The validator performs **static checks only**:
 
 Treat a passing result as evidence of repository integrity. Use tenant preflight to verify schema compatibility and run each hunt against representative data to validate detection behavior before deployment.
 
-CI also runs [the setup safety checks](tests/Test-EntraSetupSafety.ps1) with mocked Azure calls. They verify that both writes request confirmation by default, `Preview` and `Apply -WhatIf` issue zero writes, repeated setup reuses the configuration, and mismatched targets stop setup.
+CI also runs [the setup safety checks](tests/Test-EntraSetupSafety.ps1) with mocked Azure calls. They cover write confirmation, zero writes in `Preview` and `Apply -WhatIf`, provider registration failures, and safe retries after a partial setup. `Apply` verifies the workspace destination and enabled log categories after writing. If verification fails, review the reported state before retrying.
 
 ### Release gate for detection changes
 
