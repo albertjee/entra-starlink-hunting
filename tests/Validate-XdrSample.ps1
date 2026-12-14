@@ -152,6 +152,7 @@ $benign = 'LIKELY_BENIGN'
 $low = 'LOW_SUSPICION'
 $high = 'HIGH_SUSPICION'
 $investigate = 'INVESTIGATE'
+$alertProjection = '| project AlertId, TriageVerdict, Escalate, IncidentId, UnknownPostureInWindow, UntrustedImpactedSignIns, StarlinkSignInsInWindow, IsReplayAlert, AlertClassification, AlertClassificationSource, Evidence'
 
 $checks = @(
     @{
@@ -221,7 +222,7 @@ $checks = @(
         File = 'starlink-alert-correlation.kql'
         Key = 'AlertId'
         SignInTable = 'FixtureSignIns'
-        Projection = '| project AlertId, TriageVerdict, Escalate, IncidentId, UnknownPostureInWindow, UntrustedImpactedSignIns, StarlinkSignInsInWindow, IsReplayAlert, AlertClassification, AlertClassificationSource, Evidence'
+        Projection = $alertProjection
         Expected = [ordered]@{
             'alert-impacted' = @($high, $true, 0, 1, 'Unclassified', 'Unclassified')
             'alert-temporal' = @($high, $false, 0, 0, 'Unclassified', 'Unclassified')
@@ -241,21 +242,43 @@ $checks = @(
             'alert-window-outside' = $null
         }
     }
+    @{
+        File = 'starlink-alert-correlation.kql'
+        Key = 'AlertId'
+        Projection = $alertProjection
+        # Bind input tables without rewriting any of the shipped query, including its empty mapping.
+        TableBindings = @'
+let EntraIdSignInEvents = FixtureSignIns
+| where AccountUpn in ("travel", "replay")
+| extend NetworkAutonomousSystemNumber = 14593;
+let DeviceInfo = FixtureDevices;
+let AlertEvidence = FixtureAlertEvidence;
+let AlertInfo = FixtureAlertInfo | where AlertId in ("alert-travel", "alert-replay", "alert-mapped-replay");
+'@
+        Expected = [ordered]@{
+            'alert-travel' = @($benign, $false, 0, 0, 'Travel', 'Title')
+            'alert-replay' = @($investigate, $false, 0, 0, 'Replay', 'Title')
+            'alert-mapped-replay' = @($low, $false, 0, 0, 'Unclassified', 'Unclassified')
+        }
+    }
 )
 
 $failures = 0
 foreach ($check in $checks) {
+    $queryName = if ($check.TableBindings) { "$($check.File) (shipped)" } else { $check.File }
     try {
         $hunt = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "queries/defender-xdr/$($check.File)")
-        # Swap table names, configure reserved prefixes, and supply fixture-only mappings in memory.
-        $hunt = $hunt -creplace '\bEntraIdSignInEvents\b', $check.SignInTable -creplace
-            '\bDeviceInfo\b', 'FixtureDevices' -creplace '\bAlertEvidence\b', 'FixtureAlertEvidence' -creplace
-            '\bAlertInfo\b', 'FixtureAlertInfo' -creplace
-            '(?m)^let starlinkIPv4Ranges = .*?;', 'let starlinkIPv4Ranges = dynamic(["192.0.2.0/24"]);' -creplace
-            '(?m)^let starlinkIPv6Ranges = .*?;', 'let starlinkIPv6Ranges = dynamic(["2001:db8:1459::/48"]);' -creplace
-            '(?m)^let alertMetadataMappings = datatable\(Category:string, ServiceSource:string, AlertClass:string\) \[\];',
-            'let alertMetadataMappings = FixtureAlertMetadataMappings;'
-        $query = $fixture, $hunt, $check.Projection -join "`n"
+        if (-not $check.TableBindings) {
+            # Swap table names, configure reserved prefixes, and supply fixture-only mappings in memory.
+            $hunt = $hunt -creplace '\bEntraIdSignInEvents\b', $check.SignInTable -creplace
+                '\bDeviceInfo\b', 'FixtureDevices' -creplace '\bAlertEvidence\b', 'FixtureAlertEvidence' -creplace
+                '\bAlertInfo\b', 'FixtureAlertInfo' -creplace
+                '(?m)^let starlinkIPv4Ranges = .*?;', 'let starlinkIPv4Ranges = dynamic(["192.0.2.0/24"]);' -creplace
+                '(?m)^let starlinkIPv6Ranges = .*?;', 'let starlinkIPv6Ranges = dynamic(["2001:db8:1459::/48"]);' -creplace
+                '(?m)^let alertMetadataMappings = datatable\(Category:string, ServiceSource:string, AlertClass:string\) \[\];',
+                'let alertMetadataMappings = FixtureAlertMetadataMappings;'
+        }
+        $query = $fixture, $check.TableBindings, $hunt, $check.Projection -join "`n"
         $result = Invoke-AzOperationalInsightsQuery -WorkspaceId $WorkspaceId -Query $query -DefaultProfile $AzContext
         if ($result.Error) {
             throw "Log Analytics returned an incomplete result. $($result.Error)"
@@ -264,7 +287,7 @@ foreach ($check in $checks) {
     }
     catch {
         $failures++
-        [pscustomobject]@{ Query = $check.File; Case = 'Execution'; Status = 'FAIL'; Detail = $_.Exception.Message }
+        [pscustomobject]@{ Query = $queryName; Case = 'Execution'; Status = 'FAIL'; Detail = $_.Exception.Message }
         continue
     }
 
@@ -297,14 +320,14 @@ foreach ($check in $checks) {
             }
         }
         if (-not $passed) { $failures++ }
-        [pscustomobject]@{ Query = $check.File; Case = $name; Status = ('FAIL', 'PASS')[[int]$passed]; Detail = $detail }
+        [pscustomobject]@{ Query = $queryName; Case = $name; Status = ('FAIL', 'PASS')[[int]$passed]; Detail = $detail }
     }
 
     $unexpected = @($rows | Where-Object { $_.($check.Key) -notin $check.Expected.Keys })
     if ($unexpected.Count) {
         $failures++
         [pscustomobject]@{
-            Query = $check.File; Case = 'Unexpected results'; Status = 'FAIL'
+            Query = $queryName; Case = 'Unexpected results'; Status = 'FAIL'
             Detail = $unexpected.($check.Key) -join ', '
         }
     }

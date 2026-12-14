@@ -6,7 +6,7 @@ This plan implements the [approved spec](hardening-spec.md) in three reviewable 
 
 **Files** · `tests/Validate-SentinelSample.ps1`, `tests/Validate-XdrSample.ps1`, `README.md`
 
-1. Compare the existing fixtures with the spec. Add missing cases for benign IP changes, missing device data, duplicate records, and correlation-window boundaries. Derive the boundary expectations from each query's current comparison and use a fixed reference time for the fixtures.
+1. Compare the existing fixtures with the spec. Add missing cases for benign IP changes, missing device data, duplicate records, and correlation-window boundaries. Derive the boundary expectations from each query's current comparison. Give each boundary case a shared reference time relative to query execution so exact offsets stay deterministic and fixtures stay inside the lookback.
 2. Extend the existing assertions for row count, verdict, and escalation where available. Use dedicated fixture identities so a duplicate or unexpected result can be traced to a specific case. Keep the production query files as the source for both suites.
 3. Run both suites against an approved Log Analytics test workspace. Verify failure reporting with a temporary query change in an isolated copy, then rerun against the unchanged candidate. Document the release gate in the README and record the tested commit SHA and both suite totals with each release candidate.
 

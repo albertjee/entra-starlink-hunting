@@ -192,6 +192,7 @@ try {
             $workspaceStatus = 'created'
         }
         elseif (-not $WhatIfPreference) {
+            Write-Host 'Workspace creation was declined. Apply stopped before making any changes.'
             return
         }
     }
@@ -199,6 +200,9 @@ try {
     if (-not $PSCmdlet.ShouldProcess("tenant $TenantId, diagnostic setting '$DiagnosticSettingName', workspace '$WorkspaceName'", 'Enable Entra log export to Log Analytics')) {
         if ($workspaceStatus -eq 'created') {
             Write-Host "Workspace '$WorkspaceName' created. The diagnostic setting write was declined. Rerun Apply to continue setup."
+        }
+        elseif (-not $WhatIfPreference) {
+            Write-Host "The diagnostic setting write was declined. Existing workspace '$WorkspaceName' was left as-is."
         }
         return
     }
@@ -230,7 +234,7 @@ try {
     }
 
     # A successful PUT can become visible to GET after a short delay.
-    foreach ($delaySeconds in 0, 1, 2) {
+    foreach ($delaySeconds in 0, 5, 10, 20) {
         if ($delaySeconds -gt 0) {
             Start-Sleep -Seconds $delaySeconds
         }
@@ -241,7 +245,7 @@ try {
         }
     }
     if (-not $settingVerified) {
-        throw "Diagnostic setting could not be verified after three reads. $($readback.Detail) Review the setting or retry Apply."
+        throw "Diagnostic setting could not be verified after four reads. $($readback.Detail) Review the setting or retry Apply."
     }
 }
 catch {

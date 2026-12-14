@@ -6,7 +6,7 @@
 
 ## 2. Gate releases on detection behavior
 
-GitHub Actions currently checks repository integrity and mocked setup safety. The existing Sentinel and XDR sample suites execute the pack's KQL against synthetic inputs in Log Analytics. Last recorded results were 34 Sentinel checks and 44 XDR checks.
+GitHub Actions checks repository integrity and mocked setup safety. The Sentinel and XDR sample suites execute the pack's KQL against synthetic inputs in Log Analytics. Before this hardening work, the suites passed 34 Sentinel checks and 44 XDR checks.
 
 - Extend the existing suites with any missing cases for a benign IP change, missing device data, duplicate records, and sign-ins just inside, on, and outside the correlation window. Check the expected row count and verdict. Check `Escalate` where the query emits it and assert zero findings for cases that should be excluded.
 - Make fixture timestamps deterministic for boundary cases. Run the actual query files with fixture inputs so a regression in the pack can fail the suite.
@@ -41,6 +41,7 @@ The hunt already correlates alerts to sign-ins through account and device eviden
 **Acceptance criteria**
 
 - Fixtures use test-only mappings to show that a renamed alert keeps its classification, missing or unknown metadata uses the title fallback, unrelated alerts remain unclassified, and a conflicting travel signal cannot suppress a replay signal.
+- A separate synthetic check executes the shipped correlation query without rewriting it and verifies title fallback and an unclassified result with the shipped empty mapping.
 - Existing tests for stale alerts, wrong-device evidence, and escalation continue to pass. The triage playbook explains how analysts can read the classification source.
 
 ## Implementation order

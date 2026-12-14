@@ -110,13 +110,16 @@ if ($CheckDefaultConfirmation) {
 
 if ($CheckDeclinedConfirmation) {
     $ConfirmPreference = 'High'
-    & $setup @target -Mode Apply
+    $output = & $setup @target -Mode Apply 6>&1 | Out-String
+    if ($output -notmatch 'Workspace creation was declined') { throw 'Expected a workspace creation cancellation message.' }
     Assert-Writes ''
     $state.Workspace = $exampleWorkspace
-    & $setup @target -Mode Apply
+    $output = & $setup @target -Mode Apply 6>&1 | Out-String
+    if ($output -notmatch 'diagnostic setting write was declined.*Existing workspace') { throw 'Expected a cancellation message for the existing workspace.' }
     Assert-Writes ''
     $state.Workspace = $null
-    & $setup @target -Mode Apply
+    $output = & $setup @target -Mode Apply 6>&1 | Out-String
+    if ($output -notmatch 'created.*diagnostic setting write was declined') { throw 'Expected a cancellation message that reports the created workspace.' }
     Assert-Writes 'Create'
     return
 }
@@ -144,8 +147,9 @@ Assert-Writes ''
 $state = New-TestState
 $state.ReadsAfterPut.Enqueue(@{ StatusCode = 404 })
 $state.ReadsAfterPut.Enqueue(@{ StatusCode = 200; Content = '{"properties":{"workspaceId":"/workspace/example","logs":[]}}' })
+$state.ReadsAfterPut.Enqueue(@{ StatusCode = 404 })
 & $setup @target -Mode Apply -Confirm:$false
-if (($state.Calls -join ',') -ne 'GET,Provider,Create,GET,PUT,GET,Wait 1,GET,Wait 2,GET') {
+if (($state.Calls -join ',') -ne 'GET,Provider,Create,GET,PUT,GET,Wait 5,GET,Wait 10,GET,Wait 20,GET') {
     throw "Expected registration before writes and bounded readback retries. Calls: $($state.Calls -join ',')."
 }
 $state.ProviderError = $true
@@ -181,12 +185,12 @@ Assert-Writes 'Create,PUT,PUT'
 
 $state = New-TestState
 $state.Workspace = $exampleWorkspace
-foreach ($attempt in 1..3) {
+foreach ($attempt in 1..4) {
     $state.ReadsAfterPut.Enqueue(@{ StatusCode = 404 })
 }
-Assert-ApplyFailure 'could not be verified after three reads.*Workspace.*reused.*write attempted: True.*Readback verified: False'
-if (($state.Calls -join ',') -ne 'GET,Provider,GET,PUT,GET,Wait 1,GET,Wait 2,GET') {
-    throw "Expected exactly three readback attempts. Calls: $($state.Calls -join ',')."
+Assert-ApplyFailure 'could not be verified after four reads.*Workspace.*reused.*write attempted: True.*Readback verified: False'
+if (($state.Calls -join ',') -ne 'GET,Provider,GET,PUT,GET,Wait 5,GET,Wait 10,GET,Wait 20,GET') {
+    throw "Expected exactly four readback attempts. Calls: $($state.Calls -join ',')."
 }
 & $setup @target -Mode Apply -Confirm:$false
 Assert-Writes 'PUT'
