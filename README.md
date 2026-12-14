@@ -226,6 +226,24 @@ Treat a passing result as evidence of repository integrity. Use tenant preflight
 
 CI also runs [the setup safety checks](tests/Test-EntraSetupSafety.ps1) with mocked Azure calls. They verify that both writes request confirmation by default, `Preview` and `Apply -WhatIf` issue zero writes, repeated setup reuses the configuration, and mismatched targets stop setup.
 
+### Release gate for detection changes
+
+From a clean checkout of the release candidate, run both synthetic suites using an approved Log Analytics test workspace and an account with query access. The standard pull request checks use no Azure credentials.
+
+```powershell
+$candidate = git rev-parse HEAD
+$target = @{
+    TenantId          = '<test-tenant-guid>'
+    SubscriptionId    = '<test-subscription-guid>'
+    ResourceGroupName = '<test-resource-group>'
+    WorkspaceName     = '<test-workspace>'
+}
+./Setup-EntraLogAnalytics.ps1 @target -Mode ValidateSamples
+./Setup-EntraLogAnalytics.ps1 @target -Mode ValidateXdrSamples
+```
+
+Record the candidate SHA, each suite's pass and fail totals, and any errors in the release checklist. Publish only after both suites pass for that SHA. A skipped or incomplete run leaves the gate open. The XDR suite runs synthetic data in Log Analytics. Native Defender XDR validation is tracked separately.
+
 ## MITRE ATT&CK coverage
 
 | Technique                          | Coverage                                                      |

@@ -17,6 +17,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 # Use documentation-only IPv4 and IPv6 ranges and reserved example ASNs.
 $fixture = @'
+// Place each boundary alert after the later sign-in so the earlier one is always outside the window.
+let BoundarySignInTime = bin(now(), 1h) - 3h;
 let SampleSignIns = datatable(AccountUpn:string, SessionId:string, ReportId:string,
     AgeMinutes:int, IPAddress:string, NativeAsn:int, EntraIdDeviceId:string, IsCompliant:int, ErrorCode:int)
 [
@@ -52,9 +54,18 @@ let SampleSignIns = datatable(AccountUpn:string, SessionId:string, ReportId:stri
     "unknown-device", "missing", "unknown-device-signin", 20, "192.0.2.62", int(null), "missing", 1, 0,
     "travel", "travel", "travel-signin", 20, "192.0.2.63", int(null), "trusted", 1, 0,
     "replay", "replay", "replay-signin", 20, "192.0.2.64", int(null), "trusted", 1, 0,
-    "outside", "outside", "outside-signin", 20, "192.0.2.65", int(null), "trusted", 1, 0
+    "outside", "outside", "outside-signin", 20, "192.0.2.65", int(null), "trusted", 1, 0,
+    "no-device-id", "no-device-id", "no-device-id-before", 21, "192.0.2.66", int(null), "trusted", 1, 0,
+    "no-device-id", "no-device-id", "no-device-id-after", 20, "192.0.2.67", int(null), "", 1, 0,
+    "alert-window-inside", "inside", "window-inside-before", 181, "192.0.2.68", int(null), "trusted", 1, 0,
+    "alert-window-inside", "inside", "window-inside-after", 180, "192.0.2.69", int(null), "trusted", 1, 0,
+    "alert-window-on", "on", "window-on-before", 181, "192.0.2.70", int(null), "trusted", 1, 0,
+    "alert-window-on", "on", "window-on-after", 180, "192.0.2.71", int(null), "trusted", 1, 0,
+    "alert-window-outside", "outside", "window-outside-before", 181, "192.0.2.72", int(null), "trusted", 1, 0,
+    "alert-window-outside", "outside", "window-outside-after", 180, "192.0.2.73", int(null), "trusted", 1, 0
 ]
-| extend Timestamp = ago(AgeMinutes * 1m), IsManaged = iff(ReportId in ("escalated-after", "unrelated-after"), 0, 1), DeviceTrustType = "AzureAd",
+| extend Timestamp = iff(AccountUpn startswith "alert-window-", BoundarySignInTime - (AgeMinutes * 1m - 3h), ago(AgeMinutes * 1m)),
+         IsManaged = iff(ReportId in ("escalated-after", "unrelated-after"), 0, 1), DeviceTrustType = "AzureAd",
          OSPlatform = iff(ReportId == "missing-os-before", "", "Windows11"), Browser = "Edge", Application = "Example application"
 | project-away AgeMinutes;
 let FixtureSignInsWithAsn = SampleSignIns | project-rename NetworkAutonomousSystemNumber = NativeAsn;
@@ -88,9 +99,16 @@ let FixtureAlertEvidence = datatable(AlertId:string, AccountUpn:string, DeviceId
     "alert-travel", "travel", "mde-trusted", "Impacted", 19,
     "alert-replay", "replay", "mde-trusted", "Impacted", 19,
     "alert-outside", "outside", "mde-trusted", "Impacted", 240,
-    "alert-blocked", "blocked", "mde-trusted", "Impacted", 19
+    "alert-blocked", "blocked", "mde-trusted", "Impacted", 19,
+    "alert-window-inside", "alert-window-inside", "mde-trusted", "Impacted", 60,
+    "alert-window-on", "alert-window-on", "mde-trusted", "Impacted", 60,
+    "alert-window-on", "alert-window-on", "mde-trusted", "Impacted", 60,
+    "alert-window-outside", "alert-window-outside", "mde-trusted", "Impacted", 60
 ]
-| extend Timestamp = ago(AgeMinutes * 1m)
+| extend Timestamp = case(AlertId == "alert-window-inside", BoundarySignInTime + 2h - 1s,
+                          AlertId == "alert-window-on", BoundarySignInTime + 2h,
+                          AlertId == "alert-window-outside", BoundarySignInTime + 2h + 1s,
+                          ago(AgeMinutes * 1m))
 | project-away AgeMinutes;
 let FixtureAlertInfo = datatable(AlertId:string, Title:string, Severity:string)
 [
@@ -104,7 +122,10 @@ let FixtureAlertInfo = datatable(AlertId:string, Title:string, Severity:string)
     "alert-travel", "Atypical travel", "Medium",
     "alert-replay", "AiTM example alert", "Medium",
     "alert-outside", "Example alert", "Medium",
-    "alert-blocked", "Example alert", "Medium"
+    "alert-blocked", "Example alert", "Medium",
+    "alert-window-inside", "Example alert", "Medium",
+    "alert-window-on", "Example alert", "Medium",
+    "alert-window-outside", "Example alert", "Medium"
 ]
 | extend Timestamp = iff(AlertId == "alert-old-device", ago(10d), ago(19m)), Category = "Example", ServiceSource = "Fixture";
 '@
@@ -145,6 +166,14 @@ $checks = @(
             'travel-signin' = @($investigate, $false)
             'replay-signin' = @($investigate, $false)
             'outside-signin' = @($benign, $false, 0)
+            'no-device-id-before' = @($benign, $false, 0)
+            'no-device-id-after' = @($investigate, $false, 0)
+            'window-inside-before' = @($benign, $false, 0)
+            'window-inside-after' = @($investigate, $false, 1, 1)
+            'window-on-before' = @($benign, $false, 0)
+            'window-on-after' = @($investigate, $false, 1, 1)
+            'window-outside-before' = @($benign, $false, 0)
+            'window-outside-after' = @($benign, $false, 0, 0)
         }
     }
     @{
@@ -164,6 +193,10 @@ $checks = @(
             'offboarded-after' = @($high, $false)
             'native-after' = @($benign, $false)
             'unknown-after' = @($investigate, $false)
+            'no-device-id-after' = @($investigate, $false, 0)
+            'window-inside-after' = @($investigate, $false, 1, 1)
+            'window-on-after' = @($investigate, $false, 1, 1)
+            'window-outside-after' = @($benign, $false, 0, 0)
         }
     }
     @{
@@ -181,6 +214,9 @@ $checks = @(
             'alert-unknown' = @($investigate, $false, 1, 0)
             'alert-travel' = @($benign, $false, 0, 0)
             'alert-replay' = @($investigate, $false, 0, 0)
+            'alert-window-inside' = @($low, $false, 0, 0)
+            'alert-window-on' = @($low, $false, 0, 0)
+            'alert-window-outside' = $null
         }
     }
 )

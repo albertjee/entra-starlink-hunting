@@ -15,6 +15,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # The newer sign-in uses the non-interactive table's string JSON representation.
 # The addresses are reserved for documentation.
 $fixture = @'
+// Place boundary sign-ins and risk events on one clock, well within the lookback.
+let BoundarySignInTime = bin(now(), 1h) - 3h;
 let FixtureSignIns = datatable(Interactive:bool, UserPrincipalName:string,
     CorrelationId:string, SessionId:string, IPAddress:string, AutonomousSystemNumber:string,
     DeviceId:string, Managed:bool, Latitude:real)
@@ -51,10 +53,20 @@ let FixtureSignIns = datatable(Interactive:bool, UserPrincipalName:string,
     true,  "missing-prior-os", "no-os-first", "no-os", "192.0.2.15", "14593", "device-q", false, 0.0,
     false, "missing-prior-os", "no-os-last", "no-os", "198.51.100.15", "14593", "device-q", false, 0.0,
     true,  "missing-prior-device", "no-device-first", "no-device", "192.0.2.16", "14593", "", false, 0.0,
-    false, "missing-prior-device", "no-device-last", "no-device", "198.51.100.16", "14593", "device-r", false, 0.0
+    false, "missing-prior-device", "no-device-last", "no-device", "198.51.100.16", "14593", "device-r", false, 0.0,
+    true,  "duplicate-sign-in", "dupe-old", "dupe", "192.0.2.17", "14593", "device-s", true, 0.0,
+    false, "duplicate-sign-in", "dupe-new", "dupe", "198.51.100.17", "14593", "device-s", true, 0.0,
+    false, "duplicate-sign-in", "dupe-new", "dupe", "198.51.100.17", "14593", "device-s", true, 0.0,
+    true,  "risk-window-inside", "risk-inside-old", "inside", "192.0.2.18", "14593", "device-t", true, 0.0,
+    false, "risk-window-inside", "risk-inside-new", "inside", "198.51.100.18", "14593", "device-t", true, 0.0,
+    true,  "risk-window-on", "risk-on-old", "on", "192.0.2.19", "14593", "device-u", true, 0.0,
+    false, "risk-window-on", "risk-on-new", "on", "198.51.100.19", "14593", "device-u", true, 0.0,
+    true,  "risk-window-outside", "risk-outside-old", "outside", "192.0.2.20", "14593", "device-v", true, 0.0,
+    false, "risk-window-outside", "risk-outside-new", "outside", "198.51.100.20", "14593", "device-v", true, 0.0
 ]
 // Sign-in ingestion is later than the audit activity. Compare actual activity times.
-| extend CreatedDateTime = case(CorrelationId == "interleaved-first", ago(12m),
+| extend CreatedDateTime = case(UserPrincipalName startswith "risk-window-", iff(Interactive, BoundarySignInTime - 1m, BoundarySignInTime),
+         CorrelationId == "interleaved-first", ago(12m),
          CorrelationId == "interleaved-middle" or Interactive, ago(11m), ago(10m)), TimeGenerated = ago(5m),
          AppId = "sample-app", UserAgent = "sample-browser", UserId = strcat("subject-", UserPrincipalName)
 | extend ResultType = case(Interactive, "0", UserPrincipalName == "blocked-attempt", "Failure", "Success")
@@ -76,9 +88,15 @@ let FixtureRiskEvents = datatable(UserPrincipalName:string, CorrelationId:string
     "blocked-attempt",   "blocked-new",       "anomalousToken",
     "missing-correlation", "",               "anomalousToken",
     "unlinked-nearby", "",                   "anomalousToken",
-    "unlinked-stale", "",                    "anomalousToken"
+    "unlinked-stale", "",                    "anomalousToken",
+    "risk-window-inside", "",                "anomalousToken",
+    "risk-window-on", "",                    "anomalousToken",
+    "risk-window-outside", "",               "anomalousToken"
 ]
-| extend TimeGenerated = iff(UserPrincipalName == "unlinked-stale", ago(4h), ago(9m));
+| extend TimeGenerated = case(UserPrincipalName == "risk-window-inside", BoundarySignInTime + 2h - 1s,
+                             UserPrincipalName == "risk-window-on", BoundarySignInTime + 2h,
+                             UserPrincipalName == "risk-window-outside", BoundarySignInTime + 2h + 1s,
+                             UserPrincipalName == "unlinked-stale", ago(4h), ago(9m));
 let FixtureAudit = datatable(Id:string, Result:string, ActorName:string, ActorId:string, TargetName:string, TargetId:string)
 [
     "admin-target", "success", "admin", "admin-id", "risk-correlated", "subject-risk-correlated",
@@ -111,6 +129,10 @@ $expected = [ordered]@{
     'interleaved' = @{ Verdict = 'LIKELY_BENIGN'; Escalate = $false; AlertCount = 0; CheckPair = $true }
     'missing-prior-os' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0; OSChanged = $false }
     'missing-prior-device' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0; DeviceChanged = $false }
+    'duplicate-sign-in' = @{ Verdict = 'LIKELY_BENIGN'; Escalate = $false; AlertCount = 0 }
+    'risk-window-inside' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0; Unlinked = $true }
+    'risk-window-on' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0; Unlinked = $true }
+    'risk-window-outside' = @{ Verdict = 'LIKELY_BENIGN'; Escalate = $false; AlertCount = 0; Unlinked = $false }
 }
 $queryNames = @('starlink-hop-vs-replay.kql', 'same-session-ip-hop-sentinel.kql')
 $failures = 0
@@ -155,7 +177,7 @@ foreach ($queryName in $queryNames) {
                 $expectedHopSeconds = if ($queryName -eq 'same-session-ip-hop-sentinel.kql') { 120 } else { 60 }
                 $passed = $passed -and $row.HopSeconds -eq $expectedHopSeconds
             }
-            $detail = "Verdict=$($row.TriageVerdict), Escalate=$($row.Escalate), RiskEvents=$($row.AlertCount), Velocity=$($row.VelocityFlag)"
+            $detail = "Verdict=$($row.TriageVerdict), Escalate=$($row.Escalate), RiskEvents=$($row.AlertCount), UnlinkedRisk=$($row.HasNearbyUnlinkedRisk), Velocity=$($row.VelocityFlag)"
         }
         if (-not $passed) { $failures++ }
         [pscustomobject]@{ Query = $queryName; Case = $name; Status = ('FAIL', 'PASS')[[int]$passed]; Detail = $detail }
