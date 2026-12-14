@@ -1,6 +1,4 @@
-<div align="center">
-  <img src="./assets/aegis-logo.png" alt="AEGIS Agent Identity Governance logo" width="220">
-</div>
+![AEGIS Agent Identity Governance logo](assets/aegis-logo.png)
 
 # entra-starlink-hunting
 
