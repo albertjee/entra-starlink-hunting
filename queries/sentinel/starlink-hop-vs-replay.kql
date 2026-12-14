@@ -76,7 +76,7 @@ signIns
 | extend VelocityFlag = case(SpeedKmH > 1800, "Strong", SpeedKmH > velocityThresholdKmH, "Elevated", "None")
 | extend IsPivot = isnotempty(ASN) and isnotempty(PrevASN) and ASN != PrevASN
 | extend IsPureStarlink = ASN == starlinkAsn and PrevASN == starlinkAsn
-| extend DeviceChanged = coalesce(DeviceId != PrevDeviceId, true)
+| extend DeviceChanged = isnotempty(DeviceId) and isnotempty(PrevDeviceId) and DeviceId != PrevDeviceId
 | extend OSChanged = isnotempty(OS) and isnotempty(PrevOS) and OS != PrevOS
 | extend BrowserChanged = coalesce(Browser != PrevBrowser, true)
 | extend UAChanged = coalesce(UserAgent != PrevUA, true)

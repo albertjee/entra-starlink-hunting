@@ -49,7 +49,9 @@ let FixtureSignIns = datatable(Interactive:bool, UserPrincipalName:string,
     false, "interleaved", "interleaved-middle", "other", "192.0.2.14", "14593", "device-p", true, 0.0,
     false, "interleaved", "interleaved-last", "primary", "198.51.100.14", "14593", "device-p", true, 0.0,
     true,  "missing-prior-os", "no-os-first", "no-os", "192.0.2.15", "14593", "device-q", false, 0.0,
-    false, "missing-prior-os", "no-os-last", "no-os", "198.51.100.15", "14593", "device-q", false, 0.0
+    false, "missing-prior-os", "no-os-last", "no-os", "198.51.100.15", "14593", "device-q", false, 0.0,
+    true,  "missing-prior-device", "no-device-first", "no-device", "192.0.2.16", "14593", "", false, 0.0,
+    false, "missing-prior-device", "no-device-last", "no-device", "198.51.100.16", "14593", "device-r", false, 0.0
 ]
 // Sign-in ingestion is later than the audit activity. Compare actual activity times.
 | extend CreatedDateTime = case(CorrelationId == "interleaved-first", ago(12m),
@@ -93,7 +95,7 @@ let FixtureAudit = datatable(Id:string, Result:string, ActorName:string, ActorId
 '@
 
 $expected = [ordered]@{
-    'risk-correlated'   = @{ Verdict = 'HIGH_SUSPICION'; Escalate = $true;  AlertCount = 1 }
+    'risk-correlated'   = @{ Verdict = 'HIGH_SUSPICION'; Escalate = $true;  AlertCount = 1; DeviceChanged = $true }
     'risk-uncorrelated' = @{ Verdict = 'HIGH_SUSPICION'; Escalate = $false; AlertCount = 0 }
     'managed-fast-hop'  = @{ Verdict = 'LIKELY_BENIGN';   Escalate = $false; AlertCount = 0; Velocity = 'Strong' }
     'managed-asn-pivot' = @{ Verdict = 'LOW_SUSPICION';  Escalate = $false; AlertCount = 0 }
@@ -108,6 +110,7 @@ $expected = [ordered]@{
     'unlinked-stale' = @{ Verdict = 'LIKELY_BENIGN'; Escalate = $false; AlertCount = 0; Replay = $false; Unlinked = $false }
     'interleaved' = @{ Verdict = 'LIKELY_BENIGN'; Escalate = $false; AlertCount = 0; CheckPair = $true }
     'missing-prior-os' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0; OSChanged = $false }
+    'missing-prior-device' = @{ Verdict = 'INVESTIGATE'; Escalate = $false; AlertCount = 0; DeviceChanged = $false }
 }
 $queryNames = @('starlink-hop-vs-replay.kql', 'same-session-ip-hop-sentinel.kql')
 $failures = 0
@@ -119,7 +122,7 @@ foreach ($queryName in $queryNames) {
         $hunt = $hunt -creplace '\bSigninLogs\b', 'FixtureInteractive' -creplace
             '\bAADNonInteractiveUserSignInLogs\b', 'FixtureNonInteractive' -creplace
             '\bAADUserRiskEvents\b', 'FixtureRiskEvents'
-        $query = $fixture, $hunt, '| project UserPrincipalName, TriageVerdict, Escalate, AlertCount, VelocityFlag, HighRiskReplayIndicator, HasNearbyUnlinkedRisk, HopSeconds, OSChanged' -join "`n"
+        $query = $fixture, $hunt, '| project UserPrincipalName, TriageVerdict, Escalate, AlertCount, VelocityFlag, HighRiskReplayIndicator, HasNearbyUnlinkedRisk, HopSeconds, OSChanged, DeviceChanged' -join "`n"
         $result = Invoke-AzOperationalInsightsQuery -WorkspaceId $WorkspaceId -Query $query -DefaultProfile $AzContext
         if ($result.Error) {
             throw "Log Analytics returned an incomplete result. $($result.Error)"
@@ -146,7 +149,8 @@ foreach ($queryName in $queryNames) {
                 (-not $case.Velocity -or $row.VelocityFlag -eq $case.Velocity) -and
                 (-not $case.ContainsKey('Replay') -or ([string]$row.HighRiskReplayIndicator) -eq ([string]$case.Replay)) -and
                 (-not $case.ContainsKey('Unlinked') -or ([string]$row.HasNearbyUnlinkedRisk) -eq ([string]$case.Unlinked)) -and
-                (-not $case.ContainsKey('OSChanged') -or ([string]$row.OSChanged) -eq ([string]$case.OSChanged))
+                (-not $case.ContainsKey('OSChanged') -or ([string]$row.OSChanged) -eq ([string]$case.OSChanged)) -and
+                (-not $case.ContainsKey('DeviceChanged') -or ([string]$row.DeviceChanged) -eq ([string]$case.DeviceChanged))
             if ($case.CheckPair) {
                 $expectedHopSeconds = if ($queryName -eq 'same-session-ip-hop-sentinel.kql') { 120 } else { 60 }
                 $passed = $passed -and $row.HopSeconds -eq $expectedHopSeconds
