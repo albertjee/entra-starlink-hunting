@@ -45,13 +45,19 @@ flowchart TD
 
 For immediate escalation, confirm that one alert evidence row identifies both the matching account and impacted device. When the query finds account and time proximity alone, verify the relationship during triage.
 
+`AlertClassification` reports `Replay`, `Travel`, or `Unclassified`. `AlertClassificationSource` shows whether an observed category and service mapping (`StructuredMetadata`) or a title keyword (`Title`) determined the class. For `Unclassified` alerts, use the severity and other evidence to guide triage. Replay evidence takes precedence when the signals disagree.
+
+High and Critical alerts require a recognized travel title to qualify for travel classification. A mapped alert at either severity with no travel title stays in the investigation path when the device is trusted.
+
+The shipped mapping is empty until exact category and service pairs can be verified in Defender XDR. The hunt uses title keywords in the meantime.
+
 | Finding | Verdict | Action |
 |---|---|---|
 | Untrusted Starlink sign-in matches an impacted device in the alert evidence for that account | `HIGH_SUSPICION` | Contain now. Revoke sessions and tokens. Hunt persistence. |
 | Untrusted Starlink sign-in shares the account and time window, without matching impacted-device evidence | `HIGH_SUSPICION` | Verify promptly. Contain if the user denies the activity, verification leaves it unresolved, or replay evidence is present. |
 | Missing posture evidence and no confirmed untrusted sign-in | `INVESTIGATE` | Collect device and sign-in evidence before deciding. |
 | Replay-type alert (anomalous token, AiTM, session cookie) | `INVESTIGATE` | Check the sign-in timeline and escalate to Tier 2. Contain promptly when corroborated. |
-| Non-travel High or Critical alert on a trusted device | `INVESTIGATE` | Review the alert evidence and assess its impact independently of device posture. |
+| High or Critical alert on a trusted device without a recognized travel title | `INVESTIGATE` | Review the alert evidence and assess its impact independently of device posture. |
 | Travel alert on a trusted device, no replay indicator | `LIKELY_BENIGN` | Spot-check. Dismiss to tune baseline after confirmation. |
 | Other alert on a trusted device | `LOW_SUSPICION` | Verify with user. Dismiss if confirmed. |
 

@@ -8,6 +8,8 @@ reuses a workspace in an existing resource group and adds a tenant diagnostic
 setting. Preflight runs the repository's schema query against the workspace.
 Apply requests confirmation for workspace creation and tenant log export.
 Use Apply with -WhatIf to inspect both operations without making either write.
+Apply checks Microsoft.Insights registration before writing and verifies the
+diagnostic setting after configuring log export.
 Apply includes UserRiskEvents by default because both Sentinel hunts require it.
 ValidateQueries runs the Sentinel hunts and persistence audit, returning
 only their result counts or errors. Sign in with Connect-AzAccount first.
@@ -110,68 +112,145 @@ if ($Mode -eq 'ValidateQueries') {
     return
 }
 
+function Get-DiagnosticSettingState {
+    $response = Invoke-AzRestMethod -Path $settingPath -Method GET -DefaultProfile $context -WhatIf:$false -Confirm:$false
+    switch ([int]$response.StatusCode) {
+        404 { return @{ Status = 'Missing'; Detail = 'The diagnostic setting was not found.' } }
+        200 {
+            $setting = $response.Content | ConvertFrom-Json
+            if (-not $workspace) {
+                throw "Workspace '$WorkspaceName' was not found in '$ResourceGroupName'. Diagnostic setting '$DiagnosticSettingName' already exists. Verify the workspace and review the existing diagnostic setting in Entra."
+            }
+            $workspaceId = $setting.properties.workspaceId
+            if (-not $workspaceId) {
+                return @{ Status = 'Incomplete'; Detail = "Diagnostic setting '$DiagnosticSettingName' returned no workspace destination. Review it in Entra before proceeding." }
+            }
+            if ($workspaceId -ne $workspace.ResourceId) {
+                throw "Diagnostic setting '$DiagnosticSettingName' points to a different workspace. Review it in Entra before proceeding."
+            }
+            $enabledCategories = @($setting.properties.logs | Where-Object enabled | ForEach-Object { $_.category })
+            $missingCategories = @($categories | Where-Object { $_ -notin $enabledCategories })
+            if ($missingCategories.Count) {
+                return @{
+                    Status = 'Incomplete'
+                    Detail = "Enable the missing categories ($($missingCategories -join ', ')) on existing Entra diagnostic setting '$DiagnosticSettingName', then rerun Preflight after ingestion."
+                }
+            }
+            return @{ Status = 'Verified' }
+        }
+        default { throw "Unable to read the Entra diagnostic setting (HTTP $($response.StatusCode)). $($response.Content)" }
+    }
+}
+
 $settingPath = "/providers/Microsoft.AADIAM/diagnosticSettings/${DiagnosticSettingName}?api-version=2017-04-01"
-$existing = Invoke-AzRestMethod -Path $settingPath -Method GET -DefaultProfile $context
-switch ([int]$existing.StatusCode) {
-    200 {
-        $setting = $existing.Content | ConvertFrom-Json
-        $enabledCategories = @($setting.properties.logs | Where-Object enabled | ForEach-Object category)
-        $missingCategories = @($categories | Where-Object { $_ -notin $enabledCategories })
-        if (-not $workspace) {
-            throw "Workspace '$WorkspaceName' was not found in '$ResourceGroupName'. Diagnostic setting '$DiagnosticSettingName' already exists. Verify the workspace and review the existing diagnostic setting in Entra."
+$existing = Get-DiagnosticSettingState
+if ($existing.Status -eq 'Verified') {
+    Write-Host "Diagnostic setting '$DiagnosticSettingName' already sends the requested categories to '$WorkspaceName'."
+    return
+}
+if ($existing.Status -ne 'Missing') {
+    throw $existing.Detail
+}
+if (-not $workspace -and -not $Location) {
+    throw "Workspace '$WorkspaceName' does not exist. Supply -Location to create it in the existing resource group."
+}
+
+$registerInstructions = 'Run Register-AzResourceProvider -ProviderNamespace Microsoft.Insights in the same Azure PowerShell context. Retry Apply when registration is Registered.'
+$workspaceStatus = if ($workspace) { 'reused' } else { 'not created' }
+$settingWriteAttempted = $false
+$settingVerified = $false
+try {
+    if (-not $WhatIfPreference) {
+        try {
+            $provider = Get-AzResourceProvider -ProviderNamespace 'Microsoft.Insights' -DefaultProfile $context
         }
-        if ($setting.properties.workspaceId -ne $workspace.ResourceId) {
-            throw "Diagnostic setting '$DiagnosticSettingName' already points to a different workspace. Review it in Entra before proceeding."
+        catch {
+            throw "Could not check Microsoft.Insights registration in subscription '$SubscriptionId'. Verify permission to read the resource provider or retry after the Azure error. $($_.Exception.Message)"
         }
-        if ($missingCategories.Count) {
-            throw "Enable the missing categories ($($missingCategories -join ', ')) on existing Entra diagnostic setting '$DiagnosticSettingName', then rerun Preflight after ingestion."
+        if (-not $provider.RegistrationState) {
+            throw "Could not determine Microsoft.Insights registration in subscription '$SubscriptionId'. Verify permission to read the resource provider and retry Apply."
         }
+        if ($provider.RegistrationState -ne 'Registered') {
+            throw "Microsoft.Insights registration in subscription '$SubscriptionId' is '$($provider.RegistrationState)'. $registerInstructions"
+        }
+    }
+
+    if (-not $workspace) {
+        if ($PSCmdlet.ShouldProcess("$ResourceGroupName/$WorkspaceName in subscription $SubscriptionId", 'Create Log Analytics workspace')) {
+            $workspaceStatus = 'creation attempted but not confirmed'
+            $workspaceParameters = @{
+                ResourceGroupName = $ResourceGroupName
+                Name = $WorkspaceName
+                Location = $Location
+                Sku = 'PerGB2018'
+                DefaultProfile = $context
+            }
+            $workspace = New-AzOperationalInsightsWorkspace @workspaceParameters
+            if (-not $workspace.ResourceId) {
+                throw 'Azure did not return the new workspace resource ID. Verify the workspace before retrying.'
+            }
+            $workspaceStatus = 'created'
+        }
+        elseif (-not $WhatIfPreference) {
+            Write-Host 'Workspace creation was declined. Apply stopped before making any changes.'
+            return
+        }
+    }
+
+    if (-not $PSCmdlet.ShouldProcess("tenant $TenantId, diagnostic setting '$DiagnosticSettingName', workspace '$WorkspaceName'", 'Enable Entra log export to Log Analytics')) {
+        if ($workspaceStatus -eq 'created') {
+            Write-Host "Workspace '$WorkspaceName' created. The diagnostic setting write was declined. Rerun Apply to continue setup."
+        }
+        elseif (-not $WhatIfPreference) {
+            Write-Host "The diagnostic setting write was declined. Existing workspace '$WorkspaceName' was left as-is."
+        }
+        return
+    }
+
+    # Check again after any workspace creation and confirmation prompts.
+    $current = Get-DiagnosticSettingState
+    if ($current.Status -eq 'Verified') {
         Write-Host "Diagnostic setting '$DiagnosticSettingName' already sends the requested categories to '$WorkspaceName'."
         return
     }
-    404 {}
-    default {
-        throw "Unable to read the Entra diagnostic setting (HTTP $($existing.StatusCode)). $($existing.Content)"
+    if ($current.Status -ne 'Missing') {
+        throw $current.Detail
+    }
+
+    $payload = @{
+        properties = @{
+            workspaceId = $workspace.ResourceId
+            logs = @($categories | ForEach-Object { @{ category = $_; enabled = $true } })
+        }
+    } | ConvertTo-Json -Depth 5 -Compress
+
+    $settingWriteAttempted = $true
+    $response = Invoke-AzRestMethod -Path $settingPath -Method PUT -Payload $payload -DefaultProfile $context -WhatIf:$false -Confirm:$false
+    if ([int]$response.StatusCode -eq 409 -and $response.Content -match 'not registered to use\s+microsoft\.insights') {
+        throw "Subscription '$SubscriptionId' must register Microsoft.Insights. $registerInstructions"
+    }
+    if ([int]$response.StatusCode -notin @(200, 201)) {
+        throw "Entra diagnostic setting creation failed (HTTP $($response.StatusCode)). $($response.Content)"
+    }
+
+    # A successful PUT can become visible to GET after a short delay.
+    foreach ($delaySeconds in 0, 5, 10, 20) {
+        if ($delaySeconds -gt 0) {
+            Start-Sleep -Seconds $delaySeconds
+        }
+        $readback = Get-DiagnosticSettingState
+        if ($readback.Status -eq 'Verified') {
+            $settingVerified = $true
+            break
+        }
+    }
+    if (-not $settingVerified) {
+        throw "Diagnostic setting could not be verified after four reads. $($readback.Detail) Review the setting or retry Apply."
     }
 }
-
-if (-not $workspace) {
-    if (-not $Location) {
-        throw "Workspace '$WorkspaceName' does not exist. Supply -Location to create it in the existing resource group."
-    }
-    $workspaceParameters = @{
-        ResourceGroupName = $ResourceGroupName
-        Name = $WorkspaceName
-        Location = $Location
-        Sku = 'PerGB2018'
-        DefaultProfile = $context
-    }
-    if ($PSCmdlet.ShouldProcess("$ResourceGroupName/$WorkspaceName in subscription $SubscriptionId", 'Create Log Analytics workspace')) {
-        $workspace = New-AzOperationalInsightsWorkspace @workspaceParameters
-    }
-    elseif (-not $WhatIfPreference) {
-        return
-    }
+catch {
+    throw "$($_.Exception.Message) Workspace '$WorkspaceName': $workspaceStatus. Diagnostic setting write attempted: $settingWriteAttempted. Readback verified: $settingVerified."
 }
 
-if (-not $PSCmdlet.ShouldProcess("tenant $TenantId, diagnostic setting '$DiagnosticSettingName', workspace '$WorkspaceName'", 'Enable Entra log export to Log Analytics')) {
-    return
-}
-
-$payload = @{
-    properties = @{
-        workspaceId = $workspace.ResourceId
-        logs = @($categories | ForEach-Object { @{ category = $_; enabled = $true } })
-    }
-} | ConvertTo-Json -Depth 5 -Compress
-
-$response = Invoke-AzRestMethod -Path $settingPath -Method PUT -Payload $payload -DefaultProfile $context
-if ([int]$response.StatusCode -eq 409 -and $response.Content -match 'not registered to use\s+microsoft\.insights') {
-    throw "Subscription '$SubscriptionId' must register Microsoft.Insights. In the same Azure PowerShell context, run Register-AzResourceProvider -ProviderNamespace Microsoft.Insights. Retry Apply once the provider is registered. Apply will reuse the workspace if it already exists."
-}
-if ([int]$response.StatusCode -notin @(200, 201)) {
-    throw "Entra diagnostic setting creation failed (HTTP $($response.StatusCode)). The workspace may already exist. $($response.Content)"
-}
-
-Write-Host "Configured '$DiagnosticSettingName' to send tenant logs to '$WorkspaceName'."
+Write-Host "Configured and verified '$DiagnosticSettingName' to send tenant logs to '$WorkspaceName'. Workspace: $workspaceStatus."
 Write-Host 'Generate a fresh sign-in and run again with -Mode Preflight after the logs arrive.'

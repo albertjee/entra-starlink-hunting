@@ -18,6 +18,8 @@ let starlinkAsn = 14593;
 // Supply current AS14593 announcements for IP families without native ASN data.
 let starlinkIPv4Ranges = dynamic([]);
 let starlinkIPv6Ranges = dynamic([]);
+// Add exact Category/ServiceSource pairs only when observed data supports the alert class.
+let alertMetadataMappings = datatable(Category:string, ServiceSource:string, AlertClass:string) [];
 let classifyNetwork = (ip:string, asn:int) {
     let inIPv4 = iff(array_length(starlinkIPv4Ranges) > 0, ipv4_is_in_any_range(ip, starlinkIPv4Ranges), bool(null));
     let inIPv6 = iff(ip contains ":" and not(ipv6_is_in_range(ip, "::ffff:0:0/96")) and array_length(starlinkIPv6Ranges) > 0,
@@ -48,6 +50,9 @@ let alerts = AlertInfo
 | where Timestamp > ago(lookback)
 | project AlertId, IncidentId = tostring(column_ifexists("IncidentId", "")), Title, Category, Severity, ServiceSource, Timestamp
 | summarize arg_max(Timestamp, *) by AlertId;
+let metadataClasses = alertMetadataMappings
+| where isnotempty(Category) and isnotempty(ServiceSource) and AlertClass in ("Replay", "Travel")
+| summarize ReplayMappings = countif(AlertClass == "Replay"), TravelMappings = countif(AlertClass == "Travel") by Category, ServiceSource;
 let accountEvidence = AlertEvidence
 | where Timestamp > ago(lookback)
 | where isnotempty(AccountUpn)
@@ -66,14 +71,28 @@ let correlated = accountEvidence
     by AccountUpn, AlertId
 | join kind=inner (alerts) on AlertId;
 correlated
-| extend IsTravelAlert = Title has_any ("impossible travel", "unlikely travel", "atypical travel")
-| extend IsReplayAlert = Title has_any ("anomalous token", "token replay", "adversary-in-the-middle", "aitm", "session cookie")
+| join kind=leftouter (metadataClasses) on Category, ServiceSource
+| extend TitleIndicatesTravel = Title has_any ("impossible travel", "unlikely travel", "atypical travel"),
+         TitleIndicatesReplay = Title has_any ("anomalous token", "token replay", "adversary-in-the-middle", "aitm", "session cookie")
+| extend MetadataIndicatesReplay = coalesce(ReplayMappings, long(0)) > 0,
+         MetadataIndicatesTravel = coalesce(TravelMappings, long(0)) > 0,
+         IsHighSeverity = Severity in~ ("High", "Critical")
+// Preserve a replay indicator even if another signal points to travel.
+| extend IsReplayAlert = MetadataIndicatesReplay or TitleIndicatesReplay,
+         TravelMetadataQualifies = MetadataIndicatesTravel and not(IsHighSeverity)
+// High and Critical alerts need title evidence to qualify as travel.
+| extend IsTravelAlert = not(IsReplayAlert) and (TravelMetadataQualifies or TitleIndicatesTravel)
+| extend AlertClassification = case(IsReplayAlert, "Replay", IsTravelAlert, "Travel", "Unclassified"),
+         AlertClassificationSource = case(
+             MetadataIndicatesReplay or (IsTravelAlert and TravelMetadataQualifies), "StructuredMetadata",
+             IsReplayAlert or IsTravelAlert, "Title",
+             "Unclassified")
 | extend TriageVerdict = case(
     UntrustedStarlinkInWindow > 0, "HIGH_SUSPICION",
-    UnknownPostureInWindow > 0 or IsReplayAlert or (Severity in~ ("High", "Critical") and not(IsTravelAlert)), "INVESTIGATE",
+    UnknownPostureInWindow > 0 or IsReplayAlert or (IsHighSeverity and not(IsTravelAlert)), "INVESTIGATE",
     IsTravelAlert, "LIKELY_BENIGN",
     "LOW_SUSPICION")
 | extend Escalate = TriageVerdict == "HIGH_SUSPICION" and UntrustedImpactedSignIns > 0
-| extend Evidence = strcat("Alert ", AlertId, " (", Title, ") | Severity=", Severity, " | Starlink sign-ins in window=", tostring(StarlinkSignInsInWindow), " | untrusted=", tostring(UntrustedStarlinkInWindow), " | unknown posture=", tostring(UnknownPostureInWindow), " | impacted device matches=", tostring(UntrustedImpactedSignIns), " | IPs=", tostring(StarlinkIPs))
-| project TriageVerdict, Escalate, IsReplayAlert, AccountUpn, AlertId, IncidentId, Title, Category, Severity, ServiceSource, Timestamp, FirstEvidence, StarlinkSignInsInWindow, UntrustedStarlinkInWindow, UnknownPostureInWindow, UntrustedImpactedSignIns, NonOnboardedInWindow, StarlinkIPs, EntraIdDeviceIds, MdeStatuses, Evidence
+| extend Evidence = strcat("Alert ", AlertId, " (", Title, ") | Severity=", Severity, " | Starlink sign-ins in window=", tostring(StarlinkSignInsInWindow), " | untrusted=", tostring(UntrustedStarlinkInWindow), " | unknown posture=", tostring(UnknownPostureInWindow), " | impacted device matches=", tostring(UntrustedImpactedSignIns), " | IPs=", tostring(StarlinkIPs), " | Classification=", AlertClassification, " (", AlertClassificationSource, ")")
+| project TriageVerdict, Escalate, IsReplayAlert, AccountUpn, AlertId, IncidentId, Title, Category, Severity, ServiceSource, Timestamp, FirstEvidence, StarlinkSignInsInWindow, UntrustedStarlinkInWindow, UnknownPostureInWindow, UntrustedImpactedSignIns, NonOnboardedInWindow, StarlinkIPs, EntraIdDeviceIds, MdeStatuses, Evidence, AlertClassification, AlertClassificationSource
 | order by TriageVerdict asc, Timestamp desc
