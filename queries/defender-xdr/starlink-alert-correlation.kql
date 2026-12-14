@@ -75,18 +75,21 @@ correlated
 | extend TitleIndicatesTravel = Title has_any ("impossible travel", "unlikely travel", "atypical travel"),
          TitleIndicatesReplay = Title has_any ("anomalous token", "token replay", "adversary-in-the-middle", "aitm", "session cookie")
 | extend MetadataIndicatesReplay = coalesce(ReplayMappings, long(0)) > 0,
-         MetadataIndicatesTravel = coalesce(TravelMappings, long(0)) > 0
+         MetadataIndicatesTravel = coalesce(TravelMappings, long(0)) > 0,
+         IsHighSeverity = Severity in~ ("High", "Critical")
 // Preserve a replay indicator even if another signal points to travel.
-| extend IsReplayAlert = MetadataIndicatesReplay or TitleIndicatesReplay
-| extend IsTravelAlert = not(IsReplayAlert) and (MetadataIndicatesTravel or TitleIndicatesTravel)
+| extend IsReplayAlert = MetadataIndicatesReplay or TitleIndicatesReplay,
+         TravelMetadataQualifies = MetadataIndicatesTravel and not(IsHighSeverity)
+// High and Critical alerts need title evidence to qualify as travel.
+| extend IsTravelAlert = not(IsReplayAlert) and (TravelMetadataQualifies or TitleIndicatesTravel)
 | extend AlertClassification = case(IsReplayAlert, "Replay", IsTravelAlert, "Travel", "Unclassified"),
          AlertClassificationSource = case(
-             MetadataIndicatesReplay or (IsTravelAlert and MetadataIndicatesTravel), "StructuredMetadata",
+             MetadataIndicatesReplay or (IsTravelAlert and TravelMetadataQualifies), "StructuredMetadata",
              IsReplayAlert or IsTravelAlert, "Title",
              "Unclassified")
 | extend TriageVerdict = case(
     UntrustedStarlinkInWindow > 0, "HIGH_SUSPICION",
-    UnknownPostureInWindow > 0 or IsReplayAlert or (Severity in~ ("High", "Critical") and not(IsTravelAlert)), "INVESTIGATE",
+    UnknownPostureInWindow > 0 or IsReplayAlert or (IsHighSeverity and not(IsTravelAlert)), "INVESTIGATE",
     IsTravelAlert, "LIKELY_BENIGN",
     "LOW_SUSPICION")
 | extend Escalate = TriageVerdict == "HIGH_SUSPICION" and UntrustedImpactedSignIns > 0

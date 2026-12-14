@@ -41,6 +41,7 @@ The hunt already correlates alerts to sign-ins through account and device eviden
 **Acceptance criteria**
 
 - Fixtures use test-only mappings to show that a renamed alert keeps its classification, missing or unknown metadata uses the title fallback, unrelated alerts remain unclassified, and a conflicting travel signal cannot suppress a replay signal.
+- High and Critical alerts require a recognized travel title to qualify for travel classification. A travel mapping alone leaves a trusted-device alert at `INVESTIGATE`.
 - A separate synthetic check executes the shipped correlation query without rewriting it and verifies title fallback and an unclassified result with the shipped empty mapping.
 - Existing tests for stale alerts, wrong-device evidence, and escalation continue to pass. The triage playbook explains how analysts can read the classification source.
 

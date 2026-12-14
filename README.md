@@ -15,7 +15,7 @@ Start with the platform your SOC uses for sign-in investigations. Detection engi
 | Validation | Evidence available |
 | --- | --- |
 | Sentinel | One Log Analytics workspace passed 38 schema checks and all 42 synthetic checks, including missing prior device ID. Both live hunts and the persistence audit ran and returned zero matches. |
-| Defender XDR synthetic | All 66 cases passed in Log Analytics, including wrong-device and stale-alert cases and the shipped correlation query with an empty metadata mapping. |
+| Defender XDR synthetic | All 69 cases passed in Log Analytics, including High and Critical travel-mapping cases and the shipped correlation query with an empty metadata mapping. |
 | Defender XDR live | Native schema, telemetry coverage, and custom detection eligibility await validation in a Defender tenant. Starlink classification requires native ASN data or maintained AS14593 prefixes. |
 
 1. **Run the static checks.** Open PowerShell 7 at the repository root.
@@ -40,7 +40,7 @@ Start with the platform your SOC uses for sign-in investigations. Detection engi
 
 3. **Validate Defender XDR.** If you have Advanced Hunting access, run both XDR preflight blocks before running the three hunts. Check network coverage against known Starlink activity. Follow the [live preflight instructions](#live-getschema-preflight).
 
-   If Defender XDR is unavailable, use the same Log Analytics workspace to run the synthetic XDR suite. Expect 66 `PASS` rows. Live Defender validation still requires a Defender tenant.
+   If Defender XDR is unavailable, use the same Log Analytics workspace to run the synthetic XDR suite. Expect 69 `PASS` rows. Live Defender validation still requires a Defender tenant.
 
    ```powershell
    $context = Get-AzContext

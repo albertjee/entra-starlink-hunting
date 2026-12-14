@@ -99,6 +99,9 @@ let FixtureAlertEvidence = datatable(AlertId:string, AccountUpn:string, DeviceId
     "alert-travel", "travel", "mde-trusted", "Impacted", 19,
     "alert-replay", "replay", "mde-trusted", "Impacted", 19,
     "alert-mapped-travel", "travel", "mde-trusted", "Impacted", 19,
+    "alert-high-mapped-travel", "travel", "mde-trusted", "Impacted", 19,
+    "alert-critical-mapped-travel", "travel", "mde-trusted", "Impacted", 19,
+    "alert-high-mapped-travel-with-title", "travel", "mde-trusted", "Impacted", 19,
     "alert-mapped-replay", "replay", "mde-trusted", "Impacted", 19,
     "alert-travel-mapping-replay-title", "replay", "mde-trusted", "Impacted", 19,
     "alert-replay-mapping-travel-title", "replay", "mde-trusted", "Impacted", 19,
@@ -126,6 +129,9 @@ let FixtureAlertInfo = datatable(AlertId:string, Title:string, Severity:string)
     "alert-travel", "Atypical travel", "Medium",
     "alert-replay", "AiTM example alert", "Medium",
     "alert-mapped-travel", "Renamed alert", "Medium",
+    "alert-high-mapped-travel", "Renamed alert", "High",
+    "alert-critical-mapped-travel", "Renamed alert", "Critical",
+    "alert-high-mapped-travel-with-title", "Atypical travel", "High",
     "alert-mapped-replay", "Renamed alert", "Medium",
     "alert-travel-mapping-replay-title", "Token replay detected", "Medium",
     "alert-replay-mapping-travel-title", "Atypical travel", "Medium",
@@ -137,7 +143,8 @@ let FixtureAlertInfo = datatable(AlertId:string, Title:string, Severity:string)
 ]
 | extend Timestamp = iff(AlertId == "alert-old-device", ago(10d), ago(19m)), ServiceSource = "Fixture",
          Category = case(AlertId == "alert-travel", "",
-                         AlertId in ("alert-mapped-travel", "alert-travel-mapping-replay-title"), "FixtureTravel",
+                         AlertId in ("alert-mapped-travel", "alert-travel-mapping-replay-title", "alert-high-mapped-travel",
+                                     "alert-critical-mapped-travel", "alert-high-mapped-travel-with-title"), "FixtureTravel",
                          AlertId in ("alert-mapped-replay", "alert-replay-mapping-travel-title"), "FixtureReplay",
                          "Example");
 let FixtureAlertMetadataMappings = datatable(Category:string, ServiceSource:string, AlertClass:string)
@@ -234,6 +241,9 @@ $checks = @(
             'alert-travel' = @($benign, $false, 0, 0, 'Travel', 'Title')
             'alert-replay' = @($investigate, $false, 0, 0, 'Replay', 'Title')
             'alert-mapped-travel' = @($benign, $false, 0, 0, 'Travel', 'StructuredMetadata')
+            'alert-high-mapped-travel' = @($investigate, $false, 0, 0, 'Unclassified', 'Unclassified')
+            'alert-critical-mapped-travel' = @($investigate, $false, 0, 0, 'Unclassified', 'Unclassified')
+            'alert-high-mapped-travel-with-title' = @($benign, $false, 0, 0, 'Travel', 'Title')
             'alert-mapped-replay' = @($investigate, $false, 0, 0, 'Replay', 'StructuredMetadata')
             'alert-travel-mapping-replay-title' = @($investigate, $false, 0, 0, 'Replay', 'Title')
             'alert-replay-mapping-travel-title' = @($investigate, $false, 0, 0, 'Replay', 'StructuredMetadata')
