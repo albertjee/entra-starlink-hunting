@@ -98,6 +98,10 @@ let FixtureAlertEvidence = datatable(AlertId:string, AccountUpn:string, DeviceId
     "alert-unknown", "unknown-device", "", "Impacted", 19,
     "alert-travel", "travel", "mde-trusted", "Impacted", 19,
     "alert-replay", "replay", "mde-trusted", "Impacted", 19,
+    "alert-mapped-travel", "travel", "mde-trusted", "Impacted", 19,
+    "alert-mapped-replay", "replay", "mde-trusted", "Impacted", 19,
+    "alert-travel-mapping-replay-title", "replay", "mde-trusted", "Impacted", 19,
+    "alert-replay-mapping-travel-title", "replay", "mde-trusted", "Impacted", 19,
     "alert-outside", "outside", "mde-trusted", "Impacted", 240,
     "alert-blocked", "blocked", "mde-trusted", "Impacted", 19,
     "alert-window-inside", "alert-window-inside", "mde-trusted", "Impacted", 60,
@@ -121,13 +125,27 @@ let FixtureAlertInfo = datatable(AlertId:string, Title:string, Severity:string)
     "alert-unknown", "Example alert", "Medium",
     "alert-travel", "Atypical travel", "Medium",
     "alert-replay", "AiTM example alert", "Medium",
+    "alert-mapped-travel", "Renamed alert", "Medium",
+    "alert-mapped-replay", "Renamed alert", "Medium",
+    "alert-travel-mapping-replay-title", "Token replay detected", "Medium",
+    "alert-replay-mapping-travel-title", "Atypical travel", "Medium",
     "alert-outside", "Example alert", "Medium",
     "alert-blocked", "Example alert", "Medium",
     "alert-window-inside", "Example alert", "Medium",
     "alert-window-on", "Example alert", "Medium",
     "alert-window-outside", "Example alert", "Medium"
 ]
-| extend Timestamp = iff(AlertId == "alert-old-device", ago(10d), ago(19m)), Category = "Example", ServiceSource = "Fixture";
+| extend Timestamp = iff(AlertId == "alert-old-device", ago(10d), ago(19m)), ServiceSource = "Fixture",
+         Category = case(AlertId == "alert-travel", "",
+                         AlertId in ("alert-mapped-travel", "alert-travel-mapping-replay-title"), "FixtureTravel",
+                         AlertId in ("alert-mapped-replay", "alert-replay-mapping-travel-title"), "FixtureReplay",
+                         "Example");
+let FixtureAlertMetadataMappings = datatable(Category:string, ServiceSource:string, AlertClass:string)
+[
+    "FixtureTravel", "Fixture", "Travel",
+    "FixtureReplay", "Fixture", "Replay",
+    "FixtureReplay", "Fixture", "Replay"
+];
 '@
 
 $benign = 'LIKELY_BENIGN'
@@ -203,19 +221,23 @@ $checks = @(
         File = 'starlink-alert-correlation.kql'
         Key = 'AlertId'
         SignInTable = 'FixtureSignIns'
-        Projection = '| project AlertId, TriageVerdict, Escalate, IncidentId, UnknownPostureInWindow, UntrustedImpactedSignIns, StarlinkSignInsInWindow'
+        Projection = '| project AlertId, TriageVerdict, Escalate, IncidentId, UnknownPostureInWindow, UntrustedImpactedSignIns, StarlinkSignInsInWindow, IsReplayAlert, AlertClassification, AlertClassificationSource, Evidence'
         Expected = [ordered]@{
-            'alert-impacted' = @($high, $true, 0, 1)
-            'alert-temporal' = @($high, $false, 0, 0)
-            'alert-later-match' = @($high, $true, 0, 1)
-            'alert-stale-device' = @($high, $false, 0, 0)
-            'alert-wrong-device' = @($high, $false, 0, 0)
+            'alert-impacted' = @($high, $true, 0, 1, 'Unclassified', 'Unclassified')
+            'alert-temporal' = @($high, $false, 0, 0, 'Unclassified', 'Unclassified')
+            'alert-later-match' = @($high, $true, 0, 1, 'Unclassified', 'Unclassified')
+            'alert-stale-device' = @($high, $false, 0, 0, 'Unclassified', 'Unclassified')
+            'alert-wrong-device' = @($high, $false, 0, 0, 'Unclassified', 'Unclassified')
             'alert-old-device' = $null
-            'alert-unknown' = @($investigate, $false, 1, 0)
-            'alert-travel' = @($benign, $false, 0, 0)
-            'alert-replay' = @($investigate, $false, 0, 0)
-            'alert-window-inside' = @($low, $false, 0, 0)
-            'alert-window-on' = @($low, $false, 0, 0)
+            'alert-unknown' = @($investigate, $false, 1, 0, 'Unclassified', 'Unclassified')
+            'alert-travel' = @($benign, $false, 0, 0, 'Travel', 'Title')
+            'alert-replay' = @($investigate, $false, 0, 0, 'Replay', 'Title')
+            'alert-mapped-travel' = @($benign, $false, 0, 0, 'Travel', 'StructuredMetadata')
+            'alert-mapped-replay' = @($investigate, $false, 0, 0, 'Replay', 'StructuredMetadata')
+            'alert-travel-mapping-replay-title' = @($investigate, $false, 0, 0, 'Replay', 'Title')
+            'alert-replay-mapping-travel-title' = @($investigate, $false, 0, 0, 'Replay', 'StructuredMetadata')
+            'alert-window-inside' = @($low, $false, 0, 0, 'Unclassified', 'Unclassified')
+            'alert-window-on' = @($low, $false, 0, 0, 'Unclassified', 'Unclassified')
             'alert-window-outside' = $null
         }
     }
@@ -225,12 +247,14 @@ $failures = 0
 foreach ($check in $checks) {
     try {
         $hunt = Get-Content -Raw -LiteralPath (Join-Path $repoRoot "queries/defender-xdr/$($check.File)")
-        # Swap table names and configure reserved prefixes in memory.
+        # Swap table names, configure reserved prefixes, and supply fixture-only mappings in memory.
         $hunt = $hunt -creplace '\bEntraIdSignInEvents\b', $check.SignInTable -creplace
             '\bDeviceInfo\b', 'FixtureDevices' -creplace '\bAlertEvidence\b', 'FixtureAlertEvidence' -creplace
             '\bAlertInfo\b', 'FixtureAlertInfo' -creplace
             '(?m)^let starlinkIPv4Ranges = .*?;', 'let starlinkIPv4Ranges = dynamic(["192.0.2.0/24"]);' -creplace
-            '(?m)^let starlinkIPv6Ranges = .*?;', 'let starlinkIPv6Ranges = dynamic(["2001:db8:1459::/48"]);'
+            '(?m)^let starlinkIPv6Ranges = .*?;', 'let starlinkIPv6Ranges = dynamic(["2001:db8:1459::/48"]);' -creplace
+            '(?m)^let alertMetadataMappings = datatable\(Category:string, ServiceSource:string, AlertClass:string\) \[\];',
+            'let alertMetadataMappings = FixtureAlertMetadataMappings;'
         $query = $fixture, $hunt, $check.Projection -join "`n"
         $result = Invoke-AzOperationalInsightsQuery -WorkspaceId $WorkspaceId -Query $query -DefaultProfile $AzContext
         if ($result.Error) {
@@ -257,8 +281,12 @@ foreach ($check in $checks) {
             if ($check.Key -eq 'AlertId') {
                 $passed = $passed -and [string]::IsNullOrEmpty($row.IncidentId) -and
                     ([string]$row.UnknownPostureInWindow) -eq ([string]$expected[2]) -and
-                    ([string]$row.UntrustedImpactedSignIns) -eq ([string]$expected[3]) -and $row.StarlinkSignInsInWindow -eq 1
+                    ([string]$row.UntrustedImpactedSignIns) -eq ([string]$expected[3]) -and $row.StarlinkSignInsInWindow -eq 1 -and
+                    $row.AlertClassification -eq $expected[4] -and $row.AlertClassificationSource -eq $expected[5] -and
+                    ([string]$row.IsReplayAlert) -eq ([string]($expected[4] -eq 'Replay')) -and
+                    $row.Evidence.Contains("Classification=$($expected[4]) ($($expected[5]))")
                 $detail += ", Sign-ins=$($row.StarlinkSignInsInWindow), Unknown posture=$($row.UnknownPostureInWindow), Impacted matches=$($row.UntrustedImpactedSignIns), IncidentId=$($row.IncidentId)"
+                $detail += ", Classification=$($row.AlertClassification), Classification source=$($row.AlertClassificationSource)"
             } elseif ($expected.Count -gt 2) {
                 $passed = $passed -and ([string]$row.AlertCount) -eq ([string]$expected[2])
                 $detail += ", Alerts=$($row.AlertCount)"

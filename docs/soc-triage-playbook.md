@@ -45,6 +45,10 @@ flowchart TD
 
 For immediate escalation, confirm that one alert evidence row identifies both the matching account and impacted device. When the query finds account and time proximity alone, verify the relationship during triage.
 
+`AlertClassification` reports `Replay`, `Travel`, or `Unclassified`. `AlertClassificationSource` shows whether an observed category and service mapping (`StructuredMetadata`) or a title keyword (`Title`) determined the class. `Unclassified` means neither signal supplied a class, so use the alert severity and other evidence to guide triage. Replay evidence takes precedence when the signals disagree.
+
+The shipped mapping is empty until exact category and service pairs can be verified in Defender XDR. The hunt uses title keywords in the meantime.
+
 | Finding | Verdict | Action |
 |---|---|---|
 | Untrusted Starlink sign-in matches an impacted device in the alert evidence for that account | `HIGH_SUSPICION` | Contain now. Revoke sessions and tokens. Hunt persistence. |
