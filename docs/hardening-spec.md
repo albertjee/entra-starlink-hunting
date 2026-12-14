@@ -9,7 +9,7 @@
 GitHub Actions checks repository integrity and mocked setup safety. The Sentinel and XDR sample suites execute the pack's KQL against synthetic inputs in Log Analytics. Before this hardening work, the suites passed 34 Sentinel checks and 44 XDR checks.
 
 - Extend the existing suites with any missing cases for a benign IP change, missing device data, duplicate records, and sign-ins just inside, on, and outside the correlation window. Check the expected row count and verdict. Check `Escalate` where the query emits it and assert zero findings for cases that should be excluded.
-- Make fixture timestamps deterministic for boundary cases. Run the actual query files with fixture inputs so a regression in the pack can fail the suite.
+- For boundary cases, use exact offsets from one reference time calculated when each query runs. This keeps the fixtures within the hunts' rolling lookback while testing both sides of the boundary. Run the actual query files with fixture inputs so a regression in the pack can fail the suite.
 - Keep pull request checks credential-free. For release candidates, run both sample suites in an approved Log Analytics test workspace and record the candidate commit SHA and pass/fail totals in the release checklist. Require passing results for that SHA before publishing the pack release. Start with an operator-run gate using the existing validation modes.
 
 **Acceptance criteria**
